@@ -22,6 +22,16 @@ local function notify_path(dir, seq)
   return dir .. "/" .. string.format("notify/%06d.json", seq)
 end
 
+local function max_seq_in_dir(dir)
+  local names = util.list_dir(dir)
+  local max = 0
+  for _, name in ipairs(names or {}) do
+    local n = tonumber(name:match("^(%d+)%.json$"))
+    if n and n > max then max = n end
+  end
+  return max
+end
+
 local function normalize_chat_env(env)
   -- Subagents never inherit integration configuration. The integration also
   -- has no tools in a subagent, but scrubbing tokens is defense in depth.
@@ -54,7 +64,101 @@ function Manager.new(opts)
   self.subs = {}
   self.order = {}
   util.mkdir_p(self.root)
+  self:_recover()
   return self
+end
+
+function Manager:_parent_state_path(sub)
+  return util.join(sub.dir, "parent_state.json")
+end
+
+function Manager:_load_parent_state(sub)
+  local state = util.read_json_file(self:_parent_state_path(sub))
+  if type(state) ~= "table" then return end
+  if type(state.parent_notify_seen) == "number" then
+    sub.parent_notify_seen = math.floor(state.parent_notify_seen)
+  end
+  if type(state.notified) == "table" then
+    for key, value in pairs(state.notified) do
+      local seq = tonumber(key)
+      if seq and value then sub.notified[seq] = true end
+    end
+  end
+end
+
+function Manager:_save_parent_state(sub)
+  local notified = {}
+  for seq, seen in pairs(sub.notified) do
+    if seen then notified[#notified + 1] = seq end
+  end
+  table.sort(notified)
+  local ok, err = util.write_json_file(self:_parent_state_path(sub), {
+    notified = notified,
+    parent_notify_seen = sub.parent_notify_seen or 0,
+  })
+  if not ok then
+    util.warn("cannot save subagent %s parent state: %s", tostring(sub.id), tostring(err))
+  end
+  return ok
+end
+
+function Manager:_recover()
+  local names = util.list_dir(self.root) or {}
+  local recovered = 0
+  for _, id in ipairs(names) do
+    local dir = util.join(self.root, id)
+    if util.is_dir(dir) then
+      local config = util.read_json_file(util.join(dir, "config.json"))
+      if type(config) == "table" and config.parent_id == self.parent_id then
+        util.mkdir_p(util.join(dir, "inbox"))
+        util.mkdir_p(util.join(dir, "responses"))
+        util.mkdir_p(util.join(dir, "notify"))
+        local sub = {
+          id = id,
+          dir = dir,
+          workspace = config.workspace or self.workspace,
+          next_seq = 0,
+          pending = {},
+          notified = {},
+          parent_notify_seen = 0,
+          session_id = config.session_id
+            or (self.llm_config.session_id and (self.llm_config.session_id .. ":" .. id))
+            or ("subagent:" .. id),
+          started_ms = util.now_ms(),
+          recovered = true,
+        }
+        self:_load_parent_state(sub)
+        local inbox_max = max_seq_in_dir(util.join(dir, "inbox"))
+        local response_max = max_seq_in_dir(util.join(dir, "responses"))
+        sub.next_seq = math.max(inbox_max, response_max)
+        local needs_worker = false
+        for seq = 1, inbox_max do
+          if util.file_exists(inbox_path(dir, seq)) and not sub.notified[seq] then
+            sub.pending[seq] = true
+            if not util.file_exists(response_path(dir, seq)) then
+              needs_worker = true
+            end
+          end
+        end
+        local cok, cerr = self:_ensure_config_file(sub)
+        if not cok then
+          util.warn("cannot update recovered subagent %s config: %s", id, tostring(cerr))
+        end
+        self.subs[id] = sub
+        self.order[#self.order + 1] = id
+        recovered = recovered + 1
+        if needs_worker then
+          local job, werr = self:_start_worker(sub)
+          if not job then
+            util.warn("cannot restart recovered subagent %s worker: %s", id, tostring(werr))
+          end
+        end
+      end
+    end
+  end
+  if recovered > 0 then
+    util.info("recovered %d subagent(s) for parent %s", recovered, tostring(self.parent_id))
+  end
 end
 
 function Manager:_write_message(sub, text)
@@ -255,6 +359,7 @@ function Manager:collect_notifications()
   for _, id in ipairs(ids) do
     local sub = self.subs[id]
     self:_sync_worker(sub)
+    local state_changed = false
     -- Messages that the subagent sent to its parent asynchronously.
     while true do
       local seq = sub.parent_notify_seen + 1
@@ -262,6 +367,7 @@ function Manager:collect_notifications()
       if not util.file_exists(path) then break end
       local msg, merr = util.read_json_file(path)
       sub.parent_notify_seen = seq
+      state_changed = true
       if msg then
         notifications[#notifications + 1] = {
           kind = "message",
@@ -278,6 +384,7 @@ function Manager:collect_notifications()
         local response = self:_read_response(sub, seq)
         if response then
           self:_consume_response(sub, seq, response)
+          state_changed = true
           notifications[#notifications + 1] = {
             subagent_id = id,
             seq = seq,
@@ -288,6 +395,7 @@ function Manager:collect_notifications()
         end
       end
     end
+    if state_changed then self:_save_parent_state(sub) end
   end
   return notifications
 end

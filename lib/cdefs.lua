@@ -83,6 +83,14 @@ int chdir(const char *path);
 typedef struct DIR DIR;
 DIR *opendir(const char *name);
 int closedir(DIR *dir);
+struct dirent {
+  unsigned long d_ino;
+  long d_off;
+  unsigned short d_reclen;
+  unsigned char d_type;
+  char d_name[256];
+};
+struct dirent *readdir(DIR *dir);
 typedef void (*sighandler_t)(int);
 sighandler_t signal(int signum, sighandler_t handler);
 

@@ -15,6 +15,7 @@ lib/
   subagent.lua            асинхронные сабагенты через файловый mailbox
   integrations.lua        загрузка/перезагрузка Lua-интеграций
   context.lua             загрузка AGENTS.md и --main-agent-load в системный промпт
+  session.lua             сохранение и загрузка сессии main-агента
   prompts.lua             системные промпты
   util.lua                логи, файлы, state, время
 integrations/telegram.lua Telegram-интеграция с pairing
@@ -73,7 +74,8 @@ luajit agent.lua
 | `--log-level LEVEL` | `debug`, `info`, `warn`, `error` |
 | `--log-file FILE` | писать логи в файл |
 | `--system-prompt TEXT` / `--system-file FILE` | дополнительные инструкции к системному промпту |
-| `--main-agent-load LIST` | файлы через запятую, читаются только главным агентом в этом порядке; после компакта перечитываются |
+| `--main-agent-load LIST` | файлы через запятую, читаются только главным агентом в этом порядке; после handoff перечитываются |
+| `--resume` / `--no-resume` | возобновить сохранённую сессию (по умолчанию, если файл есть) или начать с чистого листа |
 
 ## LLM: SSE и ретраи
 
@@ -119,6 +121,7 @@ luajit agent.lua
 - После этого контекстные файлы (`AGENTS.md`, `--main-agent-load`) перечитываются с диска.
 - Если файл не найден, пуст или не читается, история не заменяется, а в переписку добавляется `[Handoff failed: ...]`.
 - В REPL есть также `/handoff FILE`.
+- Когда в ответе LLM `usage.total_tokens` достигает 256000, агент добавляет в переписку user-уведомление `[Context usage reached ... It is time to start preparing for handoff.]` и продолжает ход. Повторно уведомление не добавляется, пока `total_tokens` не опустится ниже порога (например, после handoff) и снова не достигнет его. Для сабагентов действует так же.
 
 ## Сабагенты
 
@@ -237,9 +240,10 @@ luajit agent.lua --integration=integrations/telegram.lua
 
 ```
 .agent/
+  session.json                 история и session_id main-агента для возобновления
   tmp/                         временные файлы (shell-скрипты и т.п.)
   jobs/                        stdout/stderr фоновых sh-задач
-  subagents/<id>/              mailbox (inbox/responses/notify), config, history.json, worker.log
+  subagents/<id>/              mailbox (inbox/responses/notify), config, history.json, parent_state.json, worker.log
   integrations/<name>/         состояние интеграций (у Telegram — state.json)
 ```
 
@@ -249,7 +253,8 @@ luajit agent.lua --integration=integrations/telegram.lua
 - `/reset` очищает историю текущего REPL, оставляя system prompt; это не перезапуск процесса.
 - Контекстные файлы (`AGENTS.md`, `--main-agent-load`) перечитываются после `handoff`; без handoff изменения на диске подхватываются только новым процессом.
 - Горячей перезагрузки `agent.lua`/`lib/*` нет: изменения кода подхватываются только новым процессом.
-- При перезапуске процесса история родительского диалога теряется — она хранится в памяти, не в файле. Telegram pairing/offset лежат в `.agent/integrations/telegram/state.json` и сохраняются, история сабагентов остаётся в `.agent/subagents/<id>/history.json`, но активные воркеры привязаны к pid родителя и завершаются, когда родитель исчезает.
+- Сессия main-агента сохраняется в `.agent/session.json` после каждого успешного хода, а также после `/handoff` и `/reset`; при следующем запуске история и `session_id` восстанавливаются автоматически (`--no-resume` начинает новую сессию). Системный промпт при возобновлении пересобирается из текущих опций и контекстных файлов.
+- Telegram pairing/offset лежат в `.agent/integrations/telegram/state.json` и сохраняются. История сабагентов остаётся в `.agent/subagents/<id>/history.json`; при возобновлении main-сессии сабагенты того же `parent_id` подхватываются из `.agent/subagents/`, так что `send_message` по старому id снова работает, а недоставленные ответы/сообщения приходят уведомлениями (доставленное фиксируется в `parent_state.json`, чтобы не дублироваться). Незавершённые inbox-сообщения перезапускают воркер; если main запущен с `--no-resume` (новый `parent_id`), старые сабагенты не подключаются. Активные воркеры старого процесса завершаются, когда исчезает родитель.
 - При штатном выходе фоновые `sh`-задачи убиваются, их stdout/stderr остаются в `.agent/jobs/`.
 
 ## Docker

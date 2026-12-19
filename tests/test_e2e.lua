@@ -61,6 +61,71 @@ return function(T)
     end)
   end)
 
+  T.test("session history and session id survive process restarts", function()
+    T.with_server("tests/fixtures/resume.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-resume")
+      local r1 = T.run_agent({ "-p", "first" }, { env = T.agent_env(server), workspace = ws, timeout_ms = 5000 })
+      T.assert_true(r1 ~= nil)
+      T.assert_eq(r1.exit_code, 0, r1.stderr)
+      T.assert_eq(trim(r1.stdout), "FIRST_OK")
+      T.assert_true(util.file_exists(util.join(ws, ".agent/session.json")))
+      local r2 = T.run_agent({ "-p", "second" }, { env = T.agent_env(server), workspace = ws, timeout_ms = 5000 })
+      T.assert_true(r2 ~= nil)
+      T.assert_eq(r2.exit_code, 0, r2.stderr)
+      T.assert_eq(trim(r2.stdout), "RESUME_OK")
+      local log = T.read_log(server.log)
+      T.assert_eq(#log, 2)
+      T.assert_eq(log[1].headers["x-safeproxy-session"], log[2].headers["x-safeproxy-session"])
+      local msgs = log[2].json.messages
+      T.assert_eq(#msgs, 4)
+      T.assert_eq(msgs[2].role, "user")
+      T.assert_eq(msgs[2].content, "first")
+      T.assert_eq(msgs[3].role, "assistant")
+      T.assert_eq(msgs[3].content, "FIRST_OK")
+      T.assert_eq(msgs[4].role, "user")
+      T.assert_eq(msgs[4].content, "second")
+    end)
+  end)
+
+  T.test("--no-resume starts a fresh session", function()
+    T.with_server("tests/fixtures/resume.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-no-resume")
+      local r1 = T.run_agent({ "-p", "first" }, { env = T.agent_env(server), workspace = ws, timeout_ms = 5000 })
+      T.assert_true(r1 ~= nil)
+      T.assert_eq(r1.exit_code, 0, r1.stderr)
+      local r2 = T.run_agent({ "--no-resume", "-p", "third" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 5000,
+      })
+      T.assert_true(r2 ~= nil)
+      T.assert_eq(r2.exit_code, 0, r2.stderr)
+      T.assert_eq(trim(r2.stdout), "FRESH_OK")
+      local log = T.read_log(server.log)
+      T.assert_eq(#log, 2)
+      T.assert_eq(#log[2].json.messages, 2)
+    end)
+  end)
+
+  T.test("REPL session is saved and resumed after exit", function()
+    T.with_server("tests/fixtures/resume.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-repl-resume")
+      local stdin1 = T.write_stdin_file(ws, "first\n/exit\n")
+      local r1 = T.run_agent({}, { env = T.agent_env(server), workspace = ws, stdin_path = stdin1, timeout_ms = 5000 })
+      T.assert_true(r1 ~= nil)
+      T.assert_eq(r1.exit_code, 0, r1.stderr)
+      T.assert_eq(trim(r1.stdout), "FIRST_OK")
+      local stdin2 = T.write_stdin_file(ws, "second\n/exit\n")
+      local r2 = T.run_agent({}, { env = T.agent_env(server), workspace = ws, stdin_path = stdin2, timeout_ms = 5000 })
+      T.assert_true(r2 ~= nil)
+      T.assert_eq(r2.exit_code, 0, r2.stderr)
+      T.assert_eq(trim(r2.stdout), "RESUME_OK")
+      local log = T.read_log(server.log)
+      T.assert_eq(#log, 2)
+      T.assert_eq(log[1].headers["x-safeproxy-session"], log[2].headers["x-safeproxy-session"])
+    end)
+  end)
+
   T.test("sh tool runs a foreground command and returns output plus status", function()
     T.with_server("tests/fixtures/sh_tool.lua", {}, function(server)
       local ws = T.tmp_dir("e2e-sh")
@@ -143,6 +208,33 @@ return function(T)
       T.assert_eq(final_req.messages[2].role, "user")
       T.assert_eq(final_req.messages[2].content, "HANDOFF_BODY_123")
       T.assert_eq(final_req.tools[2]["function"].name, "handoff")
+    end)
+  end)
+
+  T.test("usage.total_tokens at 256000 injects a handoff preparation notice once", function()
+    T.with_server("tests/fixtures/handoff_notify.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-handoff-notify")
+      local r = T.run_agent({ "-p", "continue" }, { env = T.agent_env(server), workspace = ws, timeout_ms = 6000 })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_eq(trim(r.stdout), "NOTIFY_OK")
+      local log = T.read_log(server.log)
+      T.assert_eq(#log, 2)
+      local msgs = log[2].json.messages
+      local last = msgs[#msgs]
+      T.assert_eq(last.role, "user")
+      T.assert_contains(last.content, "preparing for handoff")
+      T.assert_contains(last.content, "256000")
+    end)
+  end)
+
+  T.test("handoff notice is injected after tool results", function()
+    T.with_server("tests/fixtures/handoff_notify_tools.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-handoff-notify-tools")
+      local r = T.run_agent({ "-p", "continue" }, { env = T.agent_env(server), workspace = ws, timeout_ms = 6000 })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_eq(trim(r.stdout), "NOTIFY_TOOL_OK")
     end)
   end)
 
@@ -230,6 +322,71 @@ return function(T)
       end
       T.assert_eq(child_requests, 2)
       T.assert_true(saw_injected_after_tool, "mid-turn message was not injected after tool calls")
+    end)
+  end)
+
+  T.test("recovered subagent finishes pending work and delivers its notification", function()
+    T.with_server("tests/fixtures/subagent_resume.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-subagent-resume")
+      local stdin = T.write_stdin_file(ws, "delegate\n")
+      local r1 = T.run_agent({ "--enable-subagents" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        stdin_path = stdin,
+        timeout_ms = 6000,
+      })
+      T.assert_true(r1 ~= nil)
+      T.assert_eq(r1.exit_code, 0, r1.stderr)
+      T.assert_eq(trim(r1.stdout), "DELEGATED")
+      local r2 = T.run_agent({ "--enable-subagents", "--subagent-wait-ms", "3000", "-p", "continue" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 10000,
+      })
+      T.assert_true(r2 ~= nil)
+      T.assert_eq(r2.exit_code, 0, r2.stderr)
+      T.assert_eq(trim(r2.stdout), "PARENT_GOT_CHILD_DONE")
+    end)
+  end)
+
+  T.test("send_message to a recovered subagent works and notifications are not duplicated", function()
+    T.with_server("tests/fixtures/subagent_resume_send.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-subagent-resume-send")
+      local r1 = T.run_agent({ "--enable-subagents", "-p", "delegate" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 10000,
+      })
+      T.assert_true(r1 ~= nil)
+      T.assert_eq(r1.exit_code, 0, r1.stderr)
+      T.assert_eq(trim(r1.stdout), "INITIAL_DONE")
+      local r2 = T.run_agent({ "--enable-subagents", "--subagent-wait-ms", "3000", "-p", "followup" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 10000,
+      })
+      T.assert_true(r2 ~= nil)
+      T.assert_eq(r2.exit_code, 0, r2.stderr)
+      T.assert_eq(trim(r2.stdout), "PARENT_FOLLOWUP_OK")
+      local log = T.read_log(server.log)
+      local first_followup_req
+      for _, req in ipairs(log) do
+        local msgs = (req.json and req.json.messages) or {}
+        local last = msgs[#msgs] or {}
+        if last.role == "user" and last.content == "followup" then
+          first_followup_req = req
+          break
+        end
+      end
+      T.assert_true(first_followup_req ~= nil, "follow-up parent request not logged")
+      local notices = 0
+      for _, m in ipairs(first_followup_req.json.messages) do
+        if m.role == "user" and type(m.content) == "string"
+          and m.content:find("[Subagent ", 1, true) then
+          notices = notices + 1
+        end
+      end
+      T.assert_eq(notices, 1)
     end)
   end)
 

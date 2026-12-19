@@ -146,6 +146,21 @@ function M.is_dir(path)
   return true
 end
 
+function M.list_dir(path)
+  local d = C.opendir(path)
+  if d == nil then return nil, ffi.string(C.strerror(ffi.errno())) end
+  local names = {}
+  while true do
+    local ent = C.readdir(d)
+    if ent == nil then break end
+    local name = ffi.string(ent.d_name)
+    if name ~= "." and name ~= ".." then names[#names + 1] = name end
+  end
+  C.closedir(d)
+  table.sort(names)
+  return names
+end
+
 function M.mkdir_p(path)
   if not path or path == "" or path == "." then return true end
   path = M.strip_trailing_slash(path)

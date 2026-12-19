@@ -24,6 +24,7 @@ local prompts = require("lib.prompts")
 local Agent = require("lib.agent")
 local IntegrationManager = require("lib.integrations")
 local SubagentManager = require("lib.subagent")
+local session = require("lib.session")
 
 local VERSION = "tinyluagent2 0.1.0"
 
@@ -62,6 +63,8 @@ Options:
   --system-prompt TEXT       Extra instructions appended to the system prompt
   --system-file FILE         Read extra instructions from a file
   --main-agent-load LIST     Comma-separated files read only by the main agent, in order (re-read after handoff)
+  --resume                   Resume the saved session in .agent/session.json (default when present)
+  --no-resume                Start a fresh session even if a saved one exists
   --background-wait-ms N     One-shot wait for background sh jobs (default 60000)
   --subagent-wait-ms N       One-shot wait for async subagents (default 600000)
   --subagent-idle-ms N       Subagent worker idle timeout
@@ -171,6 +174,10 @@ local function parse_args(argv)
       add_main_agent_load(need(a), a)
     elseif a:match("^%-%-main%-agent%-load=") then
       add_main_agent_load(a:sub(#"--main-agent-load=" + 1), "--main-agent-load")
+    elseif a == "--resume" then
+      opts.resume = true
+    elseif a == "--no-resume" then
+      opts.resume = false
     elseif a == "--background-wait-ms" then
       opts.background_wait_ms = tonumber(need(a))
       if not opts.background_wait_ms then die("--background-wait-ms must be a number") end
@@ -217,6 +224,15 @@ else
   state_dir = util.join(workspace, ".agent")
 end
 util.set_state_dir(state_dir)
+local saved_session
+if opts.resume ~= false then
+  local data, serr = session.load()
+  if data then
+    saved_session = data
+  elseif serr then
+    util.warn("cannot load session: %s", tostring(serr))
+  end
+end
 local main_load_files = {}
 for _, raw in ipairs(opts.main_agent_load or {}) do
   local path = util.resolve_path(raw, workspace)
@@ -242,7 +258,9 @@ local llm_config = {
   stream = opts.stream,
   retries = opts.llm_retries or defaults.retries,
   retry_delay_ms = opts.llm_retry_delay_ms or defaults.retry_delay_ms,
-  session_id = util.unique_id("main_"),
+  session_id = (saved_session and type(saved_session.session_id) == "string"
+    and saved_session.session_id ~= "" and saved_session.session_id)
+    or util.unique_id("main_"),
 }
 if llm_config.stream == nil then llm_config.stream = defaults.stream end
 local agent_config = {
@@ -318,7 +336,18 @@ local agent = Agent.new({
   session_id = llm_config.session_id,
   system_prompt = system_prompt,
   main_load_files = main_load_files,
+  messages = saved_session and saved_session.messages or nil,
 })
+if saved_session then
+  agent.handoff_notified = saved_session.handoff_notified == true
+  util.info("resumed session %s (%d messages)", tostring(agent.session_id), #agent.messages)
+end
+
+local function persist_session()
+  local ok, err = session.save(agent)
+  if not ok then util.warn("cannot save session: %s", tostring(err)) end
+  return ok
+end
 
 local function cleanup()
   if integration_manager then
@@ -375,6 +404,7 @@ local function run_one_shot()
     if final == "" or final:sub(-1) ~= "\n" then io.stdout:write("\n") end
     io.stdout:flush()
   end
+  persist_session()
   cleanup()
   os.exit(0)
 end
@@ -414,6 +444,7 @@ local function assistant_turn(content, turn_opts)
     finish_stream_output()
     write_out(final)
   end
+  persist_session()
   return final
 end
 
@@ -478,6 +509,8 @@ local function reset_agent_messages()
     or { role = "system", content = system_prompt }
   agent.messages = { system }
   agent.handoff_pending = nil
+  agent.handoff_notified = false
+  persist_session()
   write_out("Conversation reset.")
 end
 
@@ -495,7 +528,12 @@ local function handle_repl_line(line)
     write_out(help_text())
   elseif cmd == "handoff" then
     local ok, err = agent:handoff(arg)
-    if ok then write_out("Handoff loaded.") else write_out("Handoff failed: " .. tostring(err)) end
+    if ok then
+      persist_session()
+      write_out("Handoff loaded.")
+    else
+      write_out("Handoff failed: " .. tostring(err))
+    end
   elseif cmd == "reset" then
     reset_agent_messages()
   elseif cmd == "integrations" then

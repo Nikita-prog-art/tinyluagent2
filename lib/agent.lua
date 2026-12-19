@@ -8,6 +8,8 @@ local util = require("lib.util")
 local Agent = {}
 Agent.__index = Agent
 
+local HANDOFF_NOTIFY_TOKENS = 256000
+
 function Agent:_build_system_prompt()
   if self.system_prompt_base == nil then return nil end
   return context.build_system_prompt(self.system_prompt_base, self.workspace, self.main_load_files)
@@ -36,6 +38,8 @@ function Agent.new(opts)
   self.session_id = opts.session_id or util.unique_id("sess_")
   self.jobs = {}
   self.handoff_pending = nil
+  self.handoff_notify_tokens = tonumber(opts.handoff_notify_tokens) or HANDOFF_NOTIFY_TOKENS
+  self.handoff_notified = false
   self.messages = opts.messages or {}
   self.system_prompt_base = opts.system_prompt
   self.main_load_files = opts.main_load_files or {}
@@ -273,6 +277,27 @@ function Agent:absorb_notifications()
   return count
 end
 
+function Agent:_maybe_notify_handoff(usage)
+  local threshold = self.handoff_notify_tokens
+  if not threshold or threshold <= 0 then return false end
+  local total = usage and tonumber(usage.total_tokens)
+  if not total then return false end
+  if total < threshold then
+    self.handoff_notified = false
+    return false
+  end
+  if self.handoff_notified then return false end
+  self.handoff_notified = true
+  self.messages[#self.messages + 1] = {
+    role = "user",
+    content = string.format(
+      "[Context usage reached %d total tokens (threshold %d). It is time to start preparing for handoff.]",
+      math.floor(total), threshold),
+  }
+  util.info("handoff notification at %d total tokens", math.floor(total))
+  return true
+end
+
 function Agent:handoff(file_path)
   if type(file_path) ~= "string" or file_path == "" then
     return nil, "handoff requires a non-empty file_path"
@@ -301,6 +326,7 @@ function Agent:handoff(file_path)
     { role = "user", content = data },
   }
   self.handoff_pending = nil
+  self.handoff_notified = false
   util.info("handoff loaded from %s (%d bytes)", path, #data)
   return true
 end
@@ -311,6 +337,8 @@ function Agent:run_until_final(opts)
   local waited_for_subagents = false
   local waited_for_jobs = false
   for iter = 1, max_iter do
+    local handoff_applied = false
+    local final_content = nil
     self:absorb_notifications()
     local tools_defs = self:tool_definitions()
     local resp, err = llm.chat(self.llm_config, self.messages, tools_defs, opts)
@@ -358,7 +386,9 @@ function Agent:run_until_final(opts)
         local hpath = self.handoff_pending
         self.handoff_pending = nil
         local ok, herr = self:handoff(hpath)
-        if not ok then
+        if ok then
+          handoff_applied = true
+        else
           util.warn("handoff failed: %s", tostring(herr))
           self.messages[#self.messages + 1] = {
             role = "user",
@@ -410,13 +440,21 @@ function Agent:run_until_final(opts)
         end
         self:absorb_notifications()
       else
-        return content, {
-          iterations = iter,
-          usage = resp.usage,
-          model = resp.model,
-          streamed = resp.streamed == true,
-        }
+        final_content = content
       end
+    end
+
+    local notified = false
+    if not handoff_applied then
+      notified = self:_maybe_notify_handoff(resp.usage)
+    end
+    if final_content ~= nil and not notified then
+      return final_content, {
+        iterations = iter,
+        usage = resp.usage,
+        model = resp.model,
+        streamed = resp.streamed == true,
+      }
     end
   end
   return nil, string.format("agent exceeded max iterations (%d)", max_iter)
