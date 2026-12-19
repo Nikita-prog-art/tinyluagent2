@@ -1,9 +1,8 @@
 FROM alpine:3.20
 
-# LuaJIT pulls in libgcc. OpenSSL 3 and CA certificates are part of the
-# Alpine base image; the agent talks to HTTPS via LuaJIT FFI + libssl.
-# xz is needed by busybox tar -J for compressing archived sessions.
-RUN apk add --no-cache luajit xz
+# LuaJIT pulls in libgcc. OpenSSL 3, CA certificates, and busybox gzip are
+# part of the Alpine base image; the agent talks to HTTPS via LuaJIT FFI + libssl.
+RUN apk add --no-cache luajit
 
 WORKDIR /workspace
 

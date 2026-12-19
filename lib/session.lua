@@ -44,11 +44,11 @@ local function new_archive_path(session_id)
   if not ok then return nil, err end
   local base = string.format("session-%s-%d",
     util.sanitize_name(session_id or "unknown"), util.now_ms())
-  local path = util.join(dir, base .. ".tar.xz")
+  local path = util.join(dir, base .. ".json.gz")
   local n = 1
   while util.file_exists(path) do
     n = n + 1
-    path = util.join(dir, string.format("%s-%d.tar.xz", base, n))
+    path = util.join(dir, string.format("%s-%d.json.gz", base, n))
   end
   return path
 end
@@ -56,23 +56,22 @@ end
 local function archive_file(path, session_id)
   local archive, err = new_archive_path(session_id)
   if not archive then return nil, err end
-  local result, rerr = proc.run({
-    "tar", "-cJf", archive,
-    "-C", util.dirname(path),
-    util.basename(path),
-  }, {
+  local result, rerr = proc.run({ "gzip", "-c", path }, {
     timeout_ms = 30000,
     keep_files = true,
   })
   if not result then
-    os.remove(archive)
-    return nil, rerr or "cannot run tar"
+    return nil, rerr or "cannot run gzip"
   end
   if not result.ok then
-    os.remove(archive)
     local detail = tostring(result.stderr or ""):gsub("%s+$", "")
-    return nil, string.format("tar failed (exit %s): %s",
+    return nil, string.format("gzip failed (exit %s): %s",
       tostring(result.exit_code or result.signal), detail)
+  end
+  local ok, werr = util.write_atomic(archive, result.stdout)
+  if not ok then
+    os.remove(archive)
+    return nil, werr
   end
   return archive
 end

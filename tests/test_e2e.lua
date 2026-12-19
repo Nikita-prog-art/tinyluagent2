@@ -106,9 +106,9 @@ return function(T)
       T.assert_eq(#log[2].json.messages, 2)
       local archives = util.list_dir(util.join(ws, ".agent/archives")) or {}
       T.assert_eq(#archives, 1)
-      T.assert_true(archives[1]:match("%.tar%.xz$") ~= nil)
+      T.assert_true(archives[1]:match("%.json%.gz$") ~= nil)
       local res = T.proc.run({
-        "tar", "-xJf", util.join(ws, ".agent/archives/" .. archives[1]), "-O", "session.json",
+        "gzip", "-dc", util.join(ws, ".agent/archives/" .. archives[1]),
       }, { timeout_ms = 5000 })
       T.assert_true(res ~= nil and res.ok, res and res.stderr)
       T.assert_contains(res.stdout, "first")
@@ -134,7 +134,7 @@ return function(T)
       local archives = util.list_dir(util.join(ws, ".agent/archives")) or {}
       T.assert_eq(#archives, 1)
       local res = T.proc.run({
-        "tar", "-xJf", util.join(ws, ".agent/archives/" .. archives[1]), "-O", "session.json",
+        "gzip", "-dc", util.join(ws, ".agent/archives/" .. archives[1]),
       }, { timeout_ms = 5000 })
       T.assert_true(res ~= nil and res.ok, res and res.stderr)
       T.assert_contains(res.stdout, "first")
@@ -160,7 +160,7 @@ return function(T)
       local archives = util.list_dir(util.join(ws, ".agent/archives")) or {}
       T.assert_eq(#archives, 1)
       local res = T.proc.run({
-        "tar", "-xJf", util.join(ws, ".agent/archives/" .. archives[1]), "-O", "session.json",
+        "gzip", "-dc", util.join(ws, ".agent/archives/" .. archives[1]),
       }, { timeout_ms = 5000 })
       T.assert_true(res ~= nil and res.ok, res and res.stderr)
       T.assert_contains(res.stdout, "first")
@@ -275,7 +275,7 @@ return function(T)
       local archives = util.list_dir(util.join(ws, ".agent/archives")) or {}
       T.assert_eq(#archives, 1)
       local res = T.proc.run({
-        "tar", "-xJf", util.join(ws, ".agent/archives/" .. archives[1]), "-O", "session.json",
+        "gzip", "-dc", util.join(ws, ".agent/archives/" .. archives[1]),
       }, { timeout_ms = 5000 })
       T.assert_true(res ~= nil and res.ok, res and res.stderr)
       T.assert_contains(res.stdout, "write handoff and switch")

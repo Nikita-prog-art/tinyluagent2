@@ -28,7 +28,7 @@ examples/agent-compose.yaml
 
 - LuaJIT 2.1 (в Alpine: `apk add --no-cache luajit`)
 - `/bin/sh` (busybox в Alpine) для тула `sh`
-- `tar` (busybox) и `xz` для архивации старых сессий (`apk add --no-cache xz` в Alpine)
+- `gzip` (в busybox Alpine уже есть) для архивации старых сессий
 - `libssl.so.3` + `libcrypto.so.3` и CA-сертификаты для HTTPS. В `alpine:3.20` они уже есть в базовом образе; в Dockerfile ничего дополнительно для TLS ставить не нужно.
 - Для запуска LLM: работающий safeproxy и его base URL.
 
@@ -243,7 +243,7 @@ luajit agent.lua --integration=integrations/telegram.lua
 ```
 .agent/
   session.json                 текущая история и session_id main-агента
-  archives/                    старые сессии: session-<session_id>-<ms>.tar.xz (внутри session.json)
+  archives/                    старые сессии: session-<session_id>-<ms>.json.gz (сжатый session.json)
   tmp/                         временные файлы (shell-скрипты и т.п.)
   jobs/                        stdout/stderr фоновых sh-задач
   subagents/<id>/              mailbox (inbox/responses/notify), config, history.json, parent_state.json, worker.log
@@ -257,7 +257,7 @@ luajit agent.lua --integration=integrations/telegram.lua
 - Контекстные файлы (`AGENTS.md`, `--main-agent-load`) перечитываются после `handoff`; без handoff изменения на диске подхватываются только новым процессом.
 - Горячей перезагрузки `agent.lua`/`lib/*` нет: изменения кода подхватываются только новым процессом.
 - Сессия main-агента сохраняется в `.agent/session.json` после каждого успешного хода, а также после `/handoff` и `/reset`; при следующем запуске история и `session_id` восстанавливаются автоматически. Системный промпт при возобновлении пересобирается из текущих опций и контекстных файлов.
-- Перед заменой старой сессии (`handoff`, `/reset`, запуск с `--no-resume`) текущий `session.json` архивируется через `tar -cJf` в `.agent/archives/session-<session_id>-<ms>.tar.xz`; при `--no-resume` старый `session.json` после успешной архивации удаляется. Если архивация не удалась, handoff/reset/запуск с `--no-resume` завершаются ошибкой, а старая история не заменяется.
+- Перед заменой старой сессии (`handoff`, `/reset`, запуск с `--no-resume`) текущий `session.json` сжимается gzip в `.agent/archives/session-<session_id>-<ms>.json.gz`; при `--no-resume` старый `session.json` после успешной архивации удаляется. Если архивация не удалась, handoff/reset/запуск с `--no-resume` завершаются ошибкой, а старая история не заменяется.
 - Telegram pairing/offset лежат в `.agent/integrations/telegram/state.json` и сохраняются. История сабагентов остаётся в `.agent/subagents/<id>/history.json`; при возобновлении main-сессии сабагенты того же `parent_id` подхватываются из `.agent/subagents/`, так что `send_message` по старому id снова работает, а недоставленные ответы/сообщения приходят уведомлениями (доставленное фиксируется в `parent_state.json`, чтобы не дублироваться). Незавершённые inbox-сообщения перезапускают воркер; если main запущен с `--no-resume` (новый `parent_id`), старые сабагенты не подключаются. Активные воркеры старого процесса завершаются, когда исчезает родитель.
 - При штатном выходе фоновые `sh`-задачи убиваются, их stdout/stderr остаются в `.agent/jobs/`.
 
