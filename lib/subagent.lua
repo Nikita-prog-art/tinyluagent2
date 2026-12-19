@@ -5,7 +5,6 @@ local json = require("lib.json")
 local llm = require("lib.llm")
 local proc = require("lib.proc")
 local prompts = require("lib.prompts")
-local transcript = require("lib.transcript")
 local util = require("lib.util")
 
 local Manager = {}
@@ -31,20 +30,6 @@ local function max_seq_in_dir(dir)
     if n and n > max then max = n end
   end
   return max
-end
-
-local function write_transcript(dir, id, parent_id, session_id, workspace, messages)
-  local ok, err = transcript.write(util.join(dir, "transcript.md"), messages, {
-    kind = "subagent",
-    id = id,
-    parent_id = parent_id,
-    session_id = session_id,
-    workspace = workspace,
-  })
-  if not ok then
-    util.warn("cannot write subagent %s transcript: %s", tostring(id), tostring(err))
-  end
-  return ok
 end
 
 local function normalize_chat_env(env)
@@ -158,17 +143,6 @@ function Manager:_recover()
         local cok, cerr = self:_ensure_config_file(sub)
         if not cok then
           util.warn("cannot update recovered subagent %s config: %s", id, tostring(cerr))
-        end
-        local history = util.read_json_file(util.join(dir, "history.json"))
-        if type(history) == "table" then
-          write_transcript(
-            dir,
-            config.subagent_id or id,
-            config.parent_id,
-            config.session_id or sub.session_id,
-            sub.workspace,
-            history
-          )
         end
         self.subs[id] = sub
         self.order[#self.order + 1] = id
@@ -304,13 +278,6 @@ function Manager:create(task, fork, context, opts)
     self.subs[id] = nil
     return nil, err
   end
-  local initial_messages = {
-    { role = "system", content = prompts.subagent(cwd, self.parent_id, self.workspace) },
-  }
-  if fork == true and context ~= nil then
-    for _, message in ipairs(context) do initial_messages[#initial_messages + 1] = message end
-  end
-  write_transcript(dir, id, self.parent_id, sub.session_id, cwd, initial_messages)
   local seq, werr = self:_write_message(sub, task)
   if not seq then
     self.subs[id] = nil
@@ -567,14 +534,6 @@ function Manager.worker_main(dir)
           })
           local hok, herr = util.write_json_file(history_path, agent.messages)
           if not hok then util.warn("cannot save subagent history: %s", tostring(herr)) end
-          write_transcript(
-            dir,
-            config.subagent_id or util.basename(dir),
-            config.parent_id,
-            config.session_id or agent.session_id,
-            workspace,
-            agent.messages
-          )
           for _, consumed_seq in ipairs(consumed) do
             local response
             if final == nil then

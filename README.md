@@ -16,7 +16,6 @@ lib/
   integrations.lua        загрузка/перезагрузка Lua-интеграций
   context.lua             загрузка AGENTS.md и --main-agent-load в системный промпт
   session.lua             сохранение и загрузка сессии main-агента
-  transcript.lua          человекочитаемый Markdown-транскрипт агента
   prompts.lua             системные промпты
   util.lua                логи, файлы, state, время
 integrations/telegram.lua Telegram-интеграция с pairing
@@ -242,10 +241,9 @@ luajit agent.lua --integration=integrations/telegram.lua
 ```
 .agent/
   session.json                 история и session_id main-агента для возобновления
-  transcript.md                читаемый транскрипт main-агента
   tmp/                         временные файлы (shell-скрипты и т.п.)
   jobs/                        stdout/stderr фоновых sh-задач
-  subagents/<id>/              mailbox (inbox/responses/notify), config, history.json, parent_state.json, transcript.md, worker.log
+  subagents/<id>/              mailbox (inbox/responses/notify), config, history.json, parent_state.json, worker.log
   integrations/<name>/         состояние интеграций (у Telegram — state.json)
 ```
 
@@ -253,7 +251,6 @@ luajit agent.lua --integration=integrations/telegram.lua
 
 - `integration_reload(path)` перезагружает только интеграцию (`stop` → новый модуль → `init`); история и системный промпт агента не меняются. Описания тулов в запросе остаются прежними (стабильный префикс для кеширования), а новый список интеграций возвращается результатом `integration_reload`.
 - `/reset` очищает историю текущего REPL, оставляя system prompt; это не перезапуск процесса.
-- У каждого агента есть Markdown-транскрипт текущей истории: `.agent/transcript.md` у main-агента и `.agent/subagents/<id>/transcript.md` у каждого сабагента. В нём system/user/assistant/tool-сообщения, `reasoning_content` и `tool_calls` с аргументами; файл переписывается после успешного хода, handoff и `/reset` (и при старте/возобновлении main-агента), поэтому после handoff в нём остаётся только новая укороченная история.
 - Контекстные файлы (`AGENTS.md`, `--main-agent-load`) перечитываются после `handoff`; без handoff изменения на диске подхватываются только новым процессом.
 - Горячей перезагрузки `agent.lua`/`lib/*` нет: изменения кода подхватываются только новым процессом.
 - Сессия main-агента сохраняется в `.agent/session.json` после каждого успешного хода, а также после `/handoff` и `/reset`; при следующем запуске история и `session_id` восстанавливаются автоматически (`--no-resume` начинает новую сессию). Системный промпт при возобновлении пересобирается из текущих опций и контекстных файлов.
