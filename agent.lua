@@ -25,6 +25,7 @@ local Agent = require("lib.agent")
 local IntegrationManager = require("lib.integrations")
 local SubagentManager = require("lib.subagent")
 local session = require("lib.session")
+local transcript = require("lib.transcript")
 
 local VERSION = "tinyluagent2 0.1.0"
 
@@ -343,11 +344,25 @@ if saved_session then
   util.info("resumed session %s (%d messages)", tostring(agent.session_id), #agent.messages)
 end
 
+local function write_transcript()
+  local ok, err = transcript.write(util.state_path("transcript.md"), agent.messages, {
+    kind = "main",
+    id = agent.session_id,
+    session_id = agent.session_id,
+    workspace = workspace,
+  })
+  if not ok then util.warn("cannot write transcript: %s", tostring(err)) end
+  return ok
+end
+
 local function persist_session()
   local ok, err = session.save(agent)
   if not ok then util.warn("cannot save session: %s", tostring(err)) end
+  write_transcript()
   return ok
 end
+
+write_transcript()
 
 local function cleanup()
   if integration_manager then

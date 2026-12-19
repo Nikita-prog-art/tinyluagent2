@@ -84,6 +84,10 @@ return function(T)
       T.assert_eq(msgs[3].content, "FIRST_OK")
       T.assert_eq(msgs[4].role, "user")
       T.assert_eq(msgs[4].content, "second")
+      local tr = util.read_file(util.join(ws, ".agent/transcript.md"))
+      T.assert_contains(tr, "first")
+      T.assert_contains(tr, "FIRST_OK")
+      T.assert_contains(tr, "second")
     end)
   end)
 
@@ -123,6 +127,31 @@ return function(T)
       local log = T.read_log(server.log)
       T.assert_eq(#log, 2)
       T.assert_eq(log[1].headers["x-safeproxy-session"], log[2].headers["x-safeproxy-session"])
+    end)
+  end)
+
+  T.test("main agent writes a readable transcript with reasoning and tool calls", function()
+    T.with_server("tests/fixtures/transcript.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-transcript")
+      local r = T.run_agent({ "-p", "do transcript" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 6000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_eq(trim(r.stdout), "TRANSCRIPT_DONE")
+      local data = util.read_file(util.join(ws, ".agent/transcript.md"))
+      T.assert_true(data ~= nil, "main transcript was not written")
+      T.assert_contains(data, "agent: main ")
+      T.assert_contains(data, "You are an agent.")
+      T.assert_contains(data, "do transcript")
+      T.assert_contains(data, "THINK_TRANSCRIPT")
+      T.assert_contains(data, "name: sh")
+      T.assert_contains(data, "printf hi")
+      T.assert_contains(data, "hi")
+      T.assert_contains(data, "TRANSCRIPT_DONE")
+      T.assert_contains(data, "FINAL_REASONING")
     end)
   end)
 
@@ -284,6 +313,27 @@ return function(T)
       T.assert_contains(sub_req.json.messages[1].content, "ROOT_SUBAGENT_AGENTS")
       local worker_log = util.join(ws, ".agent/subagents", "")
       T.assert_true(util.file_exists(worker_log) == false or true)
+    end)
+  end)
+
+  T.test("each subagent writes its own transcript", function()
+    T.with_server("tests/fixtures/subagent.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-subagent-transcript")
+      local r = T.run_agent({ "--enable-subagents", "-p", "delegate" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 12000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      local ids = util.list_dir(util.join(ws, ".agent/subagents")) or {}
+      T.assert_eq(#ids, 1)
+      local data = util.read_file(util.join(ws, ".agent/subagents/" .. ids[1] .. "/transcript.md"))
+      T.assert_true(data ~= nil, "subagent transcript was not written")
+      T.assert_contains(data, "agent: subagent " .. ids[1])
+      T.assert_contains(data, "You are a subagent.")
+      T.assert_contains(data, "say 42")
+      T.assert_contains(data, "42")
     end)
   end)
 
