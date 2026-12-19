@@ -151,7 +151,7 @@ local function combine_output(result)
     if body ~= "" and body:sub(-1) ~= "\n" then body = body .. "\n" end
     if out ~= "" then body = body .. "[stderr]\n" .. err else body = err end
   end
-  return util.truncate(body, 200000)
+  return util.truncate_tail(body, 200000)
 end
 
 local function status_line(result)
@@ -283,7 +283,16 @@ function M.poll_jobs(agent)
 end
 
 function M.has_pending_jobs(agent)
-  return next(agent.jobs) ~= nil
+  for _, rec in pairs(agent.jobs) do
+    if not rec.wait_skipped then return true end
+  end
+  return false
+end
+
+function M.mark_pending_jobs_skipped(agent)
+  for _, rec in pairs(agent.jobs) do
+    if not proc.check(rec.job) then rec.wait_skipped = true end
+  end
 end
 
 function M.running_jobs(agent)
@@ -296,11 +305,14 @@ end
 
 function M.cleanup_jobs(agent, kill)
   for id, rec in pairs(agent.jobs) do
-    if kill and not rec.job.done then
-      proc.kill(rec.job.pid, 15, rec.job.new_pgroup)
-      proc.wait(rec.job, 500, { kill_on_timeout = true, grace_ms = 300, keep_files = true })
+    if kill then
+      local done = proc.check(rec.job)
+      if not done then
+        proc.kill(rec.job.pid, 15, rec.job.new_pgroup)
+        proc.wait(rec.job, 500, { kill_on_timeout = true, grace_ms = 300, keep_files = true })
+      end
+      if rec.script then os.remove(rec.script) end
     end
-    if kill and rec.script then os.remove(rec.script) end
     agent.jobs[id] = nil
   end
 end

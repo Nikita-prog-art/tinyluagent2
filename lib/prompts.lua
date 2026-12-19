@@ -1,3 +1,5 @@
+local util = require("lib.util")
+
 local M = {}
 
 local function lines(t)
@@ -88,7 +90,7 @@ function M.job_notification(job_id, result)
   end
   if output ~= "" then
     t[#t + 1] = "output:"
-    t[#t + 1] = output
+    t[#t + 1] = util.truncate_tail(output, 200000)
   else
     t[#t + 1] = "output: (empty)"
   end

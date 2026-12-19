@@ -23,7 +23,7 @@ function M.build_system_prompt(base, workspace, load_files)
     if not data then
       util.warn("cannot read %s: %s", agents_path, tostring(err))
     else
-      entries[#entries + 1] = { path = agents_path, content = data }
+      entries[#entries + 1] = { path = agents_path, content = util.sanitize_utf8(data) }
     end
   end
   for _, path in ipairs(load_files or {}) do
@@ -31,7 +31,7 @@ function M.build_system_prompt(base, workspace, load_files)
     if not data then
       return nil, "cannot read " .. tostring(path) .. ": " .. tostring(err)
     end
-    entries[#entries + 1] = { path = path, content = data }
+    entries[#entries + 1] = { path = path, content = util.sanitize_utf8(data) }
   end
   return with_entries(base, entries)
 end

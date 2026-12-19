@@ -14,6 +14,7 @@ local O_TRUNC = 512
 local WNOHANG = 1
 local SIGTERM = 15
 local SIGKILL = 9
+local OUTPUT_LIMIT = tonumber(util.getenv("AGENT_OUTPUT_LIMIT_BYTES", "200000")) or 200000
 
 local function decode_status(status)
   local sig = bit.band(status, 0x7f)
@@ -154,12 +155,24 @@ function M.spawn(argv, opts)
 end
 
 function M.read_output(job)
-  local out = util.read_file(job.stdout_path) or ""
+  local out = util.read_file_tail(job.stdout_path, OUTPUT_LIMIT) or ""
   local err = ""
   if job.stderr_path and job.stderr_path ~= job.stdout_path then
-    err = util.read_file(job.stderr_path) or ""
+    err = util.read_file_tail(job.stderr_path, OUTPUT_LIMIT) or ""
   end
   return out, err
+end
+
+function M.is_worker_pid(pid, dir)
+  pid = tonumber(pid)
+  if not pid or pid <= 0 or not M.is_alive(pid) then return false end
+  local f = io.open("/proc/" .. tostring(pid) .. "/cmdline", "rb")
+  if not f then return true end
+  local data = f:read("*a") or ""
+  f:close()
+  if data == "" then return false end -- zombie
+  return data:find("%-%-subagent%-worker") ~= nil
+    and (not dir or data:find(dir, 1, true) ~= nil)
 end
 
 function M.cleanup_output(job)

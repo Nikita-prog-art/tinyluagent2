@@ -20,16 +20,57 @@ local function session_data(agent)
   }
 end
 
+local function valid_message(message)
+  if type(message) ~= "table" then return false end
+  if type(message.role) ~= "string" or message.role == "" then return false end
+  if message.content ~= nil and type(message.content) ~= "string" then return false end
+  if message.reasoning_content ~= nil and type(message.reasoning_content) ~= "string" then return false end
+  if message.tool_calls ~= nil then
+    if type(message.tool_calls) ~= "table" then return false end
+    for _, call in ipairs(message.tool_calls) do
+      if type(call) ~= "table" then return false end
+      local fn = call["function"]
+      if type(fn) ~= "table" then return false end
+      if type(fn.name) ~= "string" or type(fn.arguments) ~= "string" then return false end
+    end
+  end
+  return true
+end
+
+local function valid_messages(messages)
+  if type(messages) ~= "table" then return false end
+  local count, max_index = 0, 0
+  for key in pairs(messages) do
+    if type(key) ~= "number" or key < 1 or key ~= math.floor(key) then return false end
+    count = count + 1
+    if key > max_index then max_index = key end
+  end
+  if count ~= max_index then return false end
+  for i = 1, count do
+    if not valid_message(messages[i]) then return false end
+  end
+  return true
+end
+
 function M.load()
   local path = M.path()
   if not util.file_exists(path) then return nil, nil end
   local data, err = util.read_json_file(path)
   if not data then return nil, err end
-  if type(data) ~= "table" or data.version ~= M.VERSION then
+  if type(data) ~= "table" then
+    return nil, "invalid session file format in " .. path
+  end
+  if data.version ~= M.VERSION then
     return nil, "unsupported session file format in " .. path
   end
-  if type(data.messages) ~= "table" then
-    return nil, "session file has no messages: " .. path
+  if data.session_id ~= nil and (type(data.session_id) ~= "string" or data.session_id == "") then
+    return nil, "invalid session_id in " .. path
+  end
+  if not valid_messages(data.messages) then
+    return nil, "session file has invalid messages: " .. path
+  end
+  if data.handoff_notified ~= nil and type(data.handoff_notified) ~= "boolean" then
+    return nil, "invalid handoff_notified in " .. path
   end
   return data
 end

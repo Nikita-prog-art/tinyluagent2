@@ -50,6 +50,36 @@ return function(T)
     T.assert_contains(data, "err")
   end)
 
+  T.test("open creates files with requested permissions", function()
+    local bit = require("bit")
+    local dir = T.tmp_dir("proc-open-mode")
+    local path = util.join(dir, "mode.txt")
+    local fd = T.C.open(path, bit.bor(1, 64, 512), 420)
+    T.assert_true(fd >= 0)
+    T.C.close(fd)
+    local r = T.run_shell("stat -c %a " .. util.shell_quote(path))
+    T.assert_eq(r.exit_code, 0, r.stderr)
+    local mode = r.stdout:match("%d%d%d")
+    T.assert_true(mode ~= nil)
+    T.assert_true(mode ~= "000", "mode was " .. tostring(mode))
+  end)
+
+  T.test("read_output only reads the tail of large output files", function()
+    local dir = T.tmp_dir("proc-big-output")
+    local out = util.join(dir, "out")
+    local err = util.join(dir, "err")
+    local job = proc.spawn({ "/bin/sh", "-c", "printf BEGIN; head -c 300000 /dev/zero | tr '\\0' a" }, {
+      stdout_path = out,
+      stderr_path = err,
+      keep_files = true,
+    })
+    T.assert_true(job ~= nil)
+    local result = proc.wait(job, 3000, { kill_on_timeout = true, keep_files = true })
+    T.assert_eq(result.exit_code, 0)
+    T.assert_true(#result.stdout <= 200000)
+    T.assert_true(not result.stdout:find("BEGIN", 1, true))
+  end)
+
   T.test("polls a background job and reads its output", function()
     local dir = T.tmp_dir("proc-bg")
     local out = util.join(dir, "out")

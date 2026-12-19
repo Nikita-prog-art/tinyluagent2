@@ -52,7 +52,8 @@ void freeaddrinfo(struct addrinfo *res);
 const char *gai_strerror(int errcode);
 int inet_pton(int af, const char *src, void *dst);
 int poll(struct pollfd *fds, unsigned long nfds, int timeout);
-int fcntl(int fd, int cmd, ...);
+int fcntl(int fd, int cmd, int arg);
+int flock(int fd, int operation);
 
 struct stat { char opaque[256]; };
 int stat(const char *path, struct stat *buf);
@@ -61,7 +62,7 @@ int unlink(const char *pathname);
 int rename(const char *oldpath, const char *newpath);
 char *getcwd(char *buf, size_t size);
 char *realpath(const char *path, char *resolved_path);
-int open(const char *pathname, int flags, ...);
+int open(const char *pathname, int flags, unsigned int mode);
 ssize_t read(int fd, void *buf, size_t count);
 ssize_t write(int fd, const void *buf, size_t count);
 int dup2(int oldfd, int newfd);

@@ -31,6 +31,58 @@ return function(T)
     T.assert_eq(#manager:names(), 0)
   end)
 
+  T.test("reload stops old module before new init and validates parameters", function()
+    local ws = T.tmp_dir("integrations-reload-order")
+    local manager = IntegrationManager.new({
+      workspace = ws,
+      state_dir = util.join(ws, ".agent/integrations"),
+    })
+    local v1 = util.join(ws, "order_v1.lua")
+    local v2 = util.join(ws, "order_v2.lua")
+    assert(util.write_file(v1, [[
+return {
+  name = "order",
+  init = function(ctx)
+    ctx.write_json(ctx.state_path("state.json"), { value = "initial" })
+  end,
+  stop = function(ctx)
+    ctx.write_json(ctx.state_path("state.json"), { value = "stopped" })
+  end,
+}
+]]))
+    assert(util.write_file(v2, [[
+return {
+  name = "order",
+  init = function(ctx)
+    ctx.write_json(ctx.state_path("state.json"), { value = "new" })
+  end,
+}
+]]))
+    local entry, err = manager:load_path(v1)
+    T.assert_true(entry ~= nil, err)
+    local ok, err2 = manager:reload(v2)
+    T.assert_true(ok ~= nil, err2)
+    local state = util.read_json_file(util.join(ws, ".agent/integrations/order/state.json"))
+    T.assert_eq(state and state.value, "new")
+    manager:stop_all()
+
+    local bad = util.join(ws, "bad_params.lua")
+    assert(util.write_file(bad, [[
+return {
+  name = "badparams",
+  tools = {
+    bad = {
+      run = function() return "ok" end,
+      parameters = { type = "object", required = "x" },
+    },
+  },
+}
+]]))
+    local bad_entry, bad_err = manager:load_path(bad)
+    T.assert_true(bad_entry == nil)
+    T.assert_contains(bad_err, "required")
+  end)
+
   T.test("integrations load in the normal Lua environment", function()
     local ws = T.tmp_dir("integrations-full-env")
     local manager = IntegrationManager.new({

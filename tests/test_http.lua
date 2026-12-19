@@ -70,6 +70,31 @@ return function(T)
     end)
   end)
 
+  T.test("fcntl prototype sets O_NONBLOCK correctly", function()
+    local bit = require("bit")
+    local fd = T.C.socket(2, 1, 0)
+    T.assert_true(fd >= 0)
+    local flags = T.C.fcntl(fd, 3, 0)
+    T.assert_true(flags >= 0)
+    T.assert_eq(T.C.fcntl(fd, 4, bit.bor(flags, 2048)), 0)
+    local newflags = T.C.fcntl(fd, 3, 0)
+    T.assert_true(bit.band(newflags, 2048) ~= 0)
+    T.C.close(fd)
+  end)
+
+  T.test("connect_timeout_ms bounds unreachable TCP connects", function()
+    local started = util.now_ms()
+    local r, err = http.request({
+      url = "http://10.255.255.1:81/",
+      timeout_ms = 5000,
+      connect_timeout_ms = 200,
+    })
+    local elapsed = util.now_ms() - started
+    T.assert_true(r == nil)
+    T.assert_true(err ~= nil)
+    T.assert_true(elapsed < 1500, "connect took too long: " .. tostring(elapsed) .. "ms")
+  end)
+
   T.test("times out a slow response quickly", function()
     T.with_server("tests/fixtures/http_mock.lua", {}, function(server)
       local started = util.now_ms()

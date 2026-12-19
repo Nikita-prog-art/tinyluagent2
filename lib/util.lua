@@ -233,7 +233,8 @@ end
 function M.dirname(path)
   path = M.strip_trailing_slash(path)
   local dir = path:match("^(.*)/[^/]*$")
-  if not dir or dir == "" then return "/" end
+  if not dir then return "." end
+  if dir == "" then return "/" end
   return dir
 end
 
@@ -248,10 +249,139 @@ function M.sanitize_name(name)
   return (tostring(name):gsub("[^%w_%-]", "_"))
 end
 
+function M.sanitize_utf8(s)
+  if type(s) ~= "string" then s = tostring(s or "") end
+  local n = #s
+  local i = 1
+  local changed = false
+  local out = {}
+  while i <= n do
+    local b1 = s:byte(i)
+    if b1 < 0x80 then
+      out[#out + 1] = string.char(b1)
+      i = i + 1
+    elseif b1 >= 0xC2 and b1 <= 0xDF then
+      local b2 = s:byte(i + 1)
+      if b2 and b2 >= 0x80 and b2 <= 0xBF then
+        out[#out + 1] = s:sub(i, i + 1)
+        i = i + 2
+      else
+        out[#out + 1] = "\239\191\189"
+        changed = true
+        i = i + 1
+      end
+    elseif b1 >= 0xE0 and b1 <= 0xEF then
+      local b2, b3 = s:byte(i + 1), s:byte(i + 2)
+      local ok2 = b2 and b3 and b2 >= 0x80 and b2 <= 0xBF and b3 >= 0x80 and b3 <= 0xBF
+      if b1 == 0xE0 then ok2 = ok2 and b2 >= 0xA0
+      elseif b1 == 0xED then ok2 = ok2 and b2 <= 0x9F end
+      if ok2 then
+        out[#out + 1] = s:sub(i, i + 2)
+        i = i + 3
+      else
+        out[#out + 1] = "\239\191\189"
+        changed = true
+        i = i + 1
+      end
+    elseif b1 >= 0xF0 and b1 <= 0xF4 then
+      local b2, b3, b4 = s:byte(i + 1), s:byte(i + 2), s:byte(i + 3)
+      local ok2 = b2 and b3 and b4 and b2 >= 0x80 and b2 <= 0xBF
+        and b3 >= 0x80 and b3 <= 0xBF and b4 >= 0x80 and b4 <= 0xBF
+      if b1 == 0xF0 then ok2 = ok2 and b2 >= 0x90
+      elseif b1 == 0xF4 then ok2 = ok2 and b2 <= 0x8F end
+      if ok2 then
+        out[#out + 1] = s:sub(i, i + 3)
+        i = i + 4
+      else
+        out[#out + 1] = "\239\191\189"
+        changed = true
+        i = i + 1
+      end
+    else
+      out[#out + 1] = "\239\191\189"
+      changed = true
+      i = i + 1
+    end
+  end
+  if not changed then return s end
+  return table.concat(out)
+end
+
+local function utf8_prefix_end(s, max)
+  if #s <= max then return #s end
+  local cut = max
+  while cut > 0 do
+    local nextb = s:byte(cut + 1)
+    if not nextb or nextb < 0x80 or nextb >= 0xC0 then break end
+    cut = cut - 1
+  end
+  return cut
+end
+
 function M.truncate(s, max)
-  if not s then return "" end
+  if s == nil then return "" end
+  s = M.sanitize_utf8(tostring(s))
   if #s <= max then return s end
-  return s:sub(1, max) .. string.format("\n... [truncated %d bytes]", #s - max)
+  local cut = utf8_prefix_end(s, max)
+  return s:sub(1, cut) .. string.format("\n... [truncated %d bytes]", #s - cut)
+end
+
+function M.truncate_tail(s, max)
+  if s == nil then return "" end
+  s = M.sanitize_utf8(tostring(s))
+  if #s <= max then return s end
+  local skip = #s - max
+  -- Move forward past UTF-8 continuation bytes so the tail begins at a codepoint.
+  while skip < #s do
+    local b = s:byte(skip + 1)
+    if not b or b < 0x80 or b >= 0xC0 then break end
+    skip = skip + 1
+  end
+  return string.format("... [truncated %d bytes]\n", skip) .. s:sub(skip + 1)
+end
+
+function M.read_file_tail(path, max_bytes)
+  local f, err = io.open(path, "rb")
+  if not f then return nil, err end
+  local size = f:seek("end")
+  if not size then
+    f:close()
+    return nil, "cannot seek " .. tostring(path)
+  end
+  local start = 0
+  if size > max_bytes then start = size - max_bytes end
+  f:seek("set", start)
+  local data = f:read("*a") or ""
+  f:close()
+  return data, size, start > 0
+end
+
+local LOCK_EX, LOCK_NB, LOCK_UN = 2, 4, 8
+local O_RDWR, O_CREAT, LOCK_MODE = 2, 64, 384 -- 0600
+function M.lock_file(path, timeout_ms)
+  local fd = C.open(path, bit.bor(O_RDWR, O_CREAT), LOCK_MODE)
+  if fd < 0 then return nil, ffi.string(C.strerror(ffi.errno())) end
+  local deadline = timeout_ms and (M.now_ms() + timeout_ms) or nil
+  while true do
+    if C.flock(fd, bit.bor(LOCK_EX, LOCK_NB)) == 0 then return fd end
+    local e = ffi.errno()
+    if e ~= 4 and e ~= 11 then
+      C.close(fd)
+      return nil, ffi.string(C.strerror(e))
+    end
+    if deadline and M.now_ms() >= deadline then
+      C.close(fd)
+      return nil, "timeout waiting for lock " .. tostring(path)
+    end
+    M.sleep(5)
+  end
+end
+
+function M.unlock_file(fd)
+  if fd then
+    C.flock(fd, LOCK_UN)
+    C.close(fd)
+  end
 end
 
 function M.random_bytes(n)

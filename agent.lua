@@ -216,7 +216,13 @@ if arg[1] == "--subagent-worker" or (arg[1] and arg[1]:match("^%-%-subagent%-wor
 end
 
 local opts = parse_args(arg)
+if opts.cwd ~= nil and opts.cwd == "" then
+  die("--cwd requires a non-empty directory")
+end
 local workspace = util.resolve_path(opts.cwd or util.cwd(), util.cwd())
+if not util.is_dir(workspace) then
+  die("workspace is not a directory: " .. tostring(opts.cwd or workspace))
+end
 local state_dir = os.getenv("AGENT_STATE_DIR")
 if state_dir and state_dir ~= "" then
   state_dir = util.resolve_path(state_dir, workspace)
@@ -224,21 +230,7 @@ else
   state_dir = util.join(workspace, ".agent")
 end
 util.set_state_dir(state_dir)
-local saved_session
-if opts.resume == false then
-  local ok, archived = session.archive_existing()
-  if not ok then
-    die("cannot archive previous session: " .. tostring(archived))
-  end
-  if archived then util.info("archived previous session to %s", archived) end
-else
-  local data, serr = session.load()
-  if data then
-    saved_session = data
-  elseif serr then
-    util.warn("cannot load session: %s", tostring(serr))
-  end
-end
+
 local main_load_files = {}
 for _, raw in ipairs(opts.main_agent_load or {}) do
   local path = util.resolve_path(raw, workspace)
@@ -252,6 +244,54 @@ if opts.log_level then util.set_log_level(opts.log_level) end
 if opts.log_file then
   local ok, err = pcall(util.set_log_file, opts.log_file)
   if not ok then die("cannot open log file: " .. tostring(err)) end
+end
+
+local is_one_shot = opts.prompt ~= nil
+if is_one_shot and (opts.integrations_enabled or #opts.integration_paths > 0) then
+  die("integrations only work in REPL mode; remove -p/--prompt")
+end
+if is_one_shot and opts.prompt == "-" then
+  opts.prompt = read_all_stdin()
+end
+
+local incoming = {}
+local integration_manager
+if opts.integrations_enabled then
+  integration_manager = IntegrationManager.new({
+    workspace = workspace,
+    state_dir = util.join(state_dir, "integrations"),
+    on_message = function(msg)
+      incoming[#incoming + 1] = msg
+    end,
+  })
+  for _, path in ipairs(opts.integration_paths) do
+    local entry, err = integration_manager:reload(path)
+    if not entry then
+      integration_manager:stop_all()
+      die("cannot load integration: " .. tostring(err))
+    end
+  end
+end
+
+local saved_session
+if opts.resume == false then
+  local ok, archived = session.archive_existing()
+  if not ok then
+    die("cannot archive previous session: " .. tostring(archived))
+  end
+  if archived then util.info("archived previous session to %s", archived) end
+else
+  local data, serr = session.load()
+  if data then
+    saved_session = data
+  elseif serr then
+    util.warn("cannot load session: %s; archiving it", tostring(serr))
+    local ok, archived = session.archive_existing()
+    if not ok then
+      die("cannot archive invalid session: " .. tostring(archived))
+    end
+    if archived then util.warn("archived invalid session to %s", archived) end
+  end
 end
 
 local defaults = llm.defaults()
@@ -275,34 +315,6 @@ local agent_config = {
   subagent_idle_ms = opts.subagent_idle_ms or tonumber(util.getenv("AGENT_SUBAGENT_IDLE_MS", "120000")),
 }
 local max_iterations = opts.max_iterations or tonumber(util.getenv("AGENT_MAX_ITERATIONS", "100")) or 100
-
-local is_one_shot = opts.prompt ~= nil
-if is_one_shot and (opts.integrations_enabled or #opts.integration_paths > 0) then
-  die("integrations only work in REPL mode; remove -p/--prompt")
-end
-
-if is_one_shot and opts.prompt == "-" then
-  opts.prompt = read_all_stdin()
-end
-
-local incoming = {}
-local integration_manager
-if opts.integrations_enabled then
-  integration_manager = IntegrationManager.new({
-    workspace = workspace,
-    state_dir = util.join(state_dir, "integrations"),
-    on_message = function(msg)
-      incoming[#incoming + 1] = msg
-    end,
-  })
-  for _, path in ipairs(opts.integration_paths) do
-    local entry, err = integration_manager:reload(path)
-    if not entry then
-      integration_manager:stop_all()
-      die("cannot load integration: " .. tostring(err))
-    end
-  end
-end
 
 local subagent_manager
 if opts.enable_subagents then
@@ -359,8 +371,9 @@ end
 local function persist_session()
   local ok, err = session.save(agent)
   if not ok then util.warn("cannot save session: %s", tostring(err)) end
-  return ok
+  return ok, err
 end
+agent.on_notifications_pending = persist_session
 
 local function cleanup()
   if integration_manager then
@@ -396,12 +409,26 @@ local function finish_stream_output()
   end
 end
 
+local function emit_final_text(text)
+  finish_stream_output()
+  text = tostring(text or "")
+  io.stdout:write(text)
+  if text == "" or text:sub(-1) ~= "\n" then io.stdout:write("\n") end
+  io.stdout:flush()
+end
+
+local function finish_streamed_response(resp)
+  if resp and resp.streamed then finish_stream_output() end
+end
+
 local function run_one_shot()
   reset_stream_output()
   local final, meta = agent:run_turn(opts.prompt, {
     wait_subagents = true,
     wait_jobs = true,
     on_delta = stream_delta,
+    on_llm_response = finish_streamed_response,
+    on_final_content = emit_final_text,
   })
   if final == nil then
     finish_stream_output()
@@ -412,10 +439,7 @@ local function run_one_shot()
   if meta and meta.streamed then
     finish_stream_output()
   else
-    finish_stream_output()
-    io.stdout:write(final)
-    if final == "" or final:sub(-1) ~= "\n" then io.stdout:write("\n") end
-    io.stdout:flush()
+    emit_final_text(final)
   end
   persist_session()
   cleanup()
@@ -444,6 +468,8 @@ local function assistant_turn(content, turn_opts)
   local o = {}
   for k, v in pairs(turn_opts or { wait_subagents = false }) do o[k] = v end
   o.on_delta = stream_delta
+  o.on_llm_response = finish_streamed_response
+  o.on_final_content = emit_final_text
   reset_stream_output()
   local final, meta = agent:run_turn(content, o)
   if final == nil then
@@ -454,8 +480,7 @@ local function assistant_turn(content, turn_opts)
   if meta and meta.streamed then
     finish_stream_output()
   else
-    finish_stream_output()
-    write_out(final)
+    emit_final_text(final)
   end
   persist_session()
   return final

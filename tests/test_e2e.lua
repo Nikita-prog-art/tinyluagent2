@@ -171,6 +171,104 @@ return function(T)
     end)
   end)
 
+  T.test("invalid saved session is archived and a fresh session works", function()
+    T.with_server("tests/fixtures/resume.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-invalid-session")
+      util.mkdir_p(util.join(ws, ".agent"))
+      util.write_file(util.join(ws, ".agent/session.json"),
+        '{"version":1,"session_id":"main_bad","messages":[123]}')
+      local r = T.run_agent({ "-p", "first" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 5000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_eq(trim(r.stdout), "FIRST_OK")
+      local archives = util.list_dir(util.join(ws, ".agent/archives")) or {}
+      T.assert_eq(#archives, 1)
+      local res = T.proc.run({
+        "gzip", "-dc", util.join(ws, ".agent/archives/" .. archives[1]),
+      }, { timeout_ms = 5000 })
+      T.assert_true(res ~= nil and res.ok, res and res.stderr)
+      T.assert_contains(res.stdout, '"messages":[123]')
+      local current = util.read_file(util.join(ws, ".agent/session.json")) or ""
+      T.assert_contains(current, "first")
+    end)
+  end)
+
+  T.test("--cwd must name an existing non-empty directory", function()
+    local base = T.tmp_dir("e2e-bad-cwd")
+    local missing = util.join(base, "missing")
+    local r = T.run_agent({ "--cwd", missing, "-p", "hi" }, {
+      env = T.agent_env(nil),
+      timeout_ms = 5000,
+    })
+    T.assert_true(r ~= nil)
+    T.assert_true(r.exit_code ~= 0)
+    T.assert_contains(r.stderr, "not a directory")
+    T.assert_true(not util.file_exists(missing))
+    local r2 = T.run_agent({ "--cwd", "", "-p", "hi" }, {
+      env = T.agent_env(nil),
+      timeout_ms = 5000,
+    })
+    T.assert_true(r2 ~= nil)
+    T.assert_true(r2.exit_code ~= 0)
+    T.assert_contains(r2.stderr, "non-empty directory")
+  end)
+
+  T.test("--no-resume validates other options before archiving the old session", function()
+    T.with_server("tests/fixtures/resume.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-no-resume-order")
+      local r1 = T.run_agent({ "-p", "first" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 5000,
+      })
+      T.assert_true(r1 ~= nil)
+      T.assert_eq(r1.exit_code, 0, r1.stderr)
+      local session_path = util.join(ws, ".agent/session.json")
+      local before = util.read_file(session_path)
+      T.assert_true(before ~= nil)
+      local r2 = T.run_agent({
+        "--no-resume", "--main-agent-load", "does-not-exist.md", "-p", "second",
+      }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 5000,
+      })
+      T.assert_true(r2 ~= nil)
+      T.assert_true(r2.exit_code ~= 0)
+      T.assert_contains(r2.stderr, "main-agent-load")
+      T.assert_eq(util.read_file(session_path), before)
+      local archives = util.list_dir(util.join(ws, ".agent/archives")) or {}
+      T.assert_eq(#archives, 0)
+    end)
+  end)
+
+  T.test("invalid bytes in shell output are sanitized before the next request", function()
+    T.with_server("tests/fixtures/utf8_tool.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-utf8-tool")
+      local r = T.run_agent({ "-p", "run bad bytes" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 6000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_eq(trim(r.stdout), "UTF8_OK")
+      local log = T.read_log(server.log)
+      local tool_content
+      for _, m in ipairs(log[2].json.messages) do
+        if m.role == "tool" then tool_content = m.content end
+      end
+      T.assert_true(tool_content ~= nil)
+      T.assert_contains(tool_content, "bad")
+      T.assert_true(not tool_content:find("\255", 1, true))
+      T.assert_eq(util.sanitize_utf8(tool_content), tool_content)
+    end)
+  end)
+
   T.test("REPL session is saved and resumed after exit", function()
     T.with_server("tests/fixtures/resume.lua", {}, function(server)
       local ws = T.tmp_dir("e2e-repl-resume")
@@ -291,7 +389,7 @@ return function(T)
       local r = T.run_agent({ "-p", "continue" }, { env = T.agent_env(server), workspace = ws, timeout_ms = 6000 })
       T.assert_true(r ~= nil)
       T.assert_eq(r.exit_code, 0, r.stderr)
-      T.assert_eq(trim(r.stdout), "NOTIFY_OK")
+      T.assert_eq(trim(r.stdout), "FIRST\nNOTIFY_OK")
       local log = T.read_log(server.log)
       T.assert_eq(#log, 2)
       local msgs = log[2].json.messages
@@ -299,6 +397,51 @@ return function(T)
       T.assert_eq(last.role, "user")
       T.assert_contains(last.content, "preparing for handoff")
       T.assert_contains(last.content, "256000")
+    end)
+  end)
+
+  T.test("handoff notice does not lose a non-stream final answer at max iterations", function()
+    T.with_server("tests/fixtures/handoff_notify.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-handoff-notify-maxiter")
+      local r = T.run_agent({ "--max-iterations", "1", "-p", "continue" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 6000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_eq(trim(r.stdout), "FIRST")
+      T.assert_eq(#T.read_log(server.log), 1)
+    end)
+  end)
+
+  T.test("streamed responses are separated between LLM iterations", function()
+    T.with_server("tests/fixtures/stream_sep.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-stream-sep")
+      local r = T.run_agent({ "-p", "check" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 6000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_eq(trim(r.stdout), "I'll check.\nResult.")
+      T.assert_true(not r.stdout:find("I'll check.Result.", 1, true))
+    end)
+  end)
+
+  T.test("one-shot waits for background jobs created in multiple waves", function()
+    T.with_server("tests/fixtures/multiwave_jobs.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-multiwave-jobs")
+      local r = T.run_agent({ "--background-wait-ms", "3000", "-p", "go" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 10000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_eq(trim(r.stdout), "ALL_JOBS_DONE")
+      T.assert_eq(#T.read_log(server.log), 5)
     end)
   end)
 
@@ -356,8 +499,10 @@ return function(T)
       T.assert_contains(sub_req.json.messages[#sub_req.json.messages].content, "say 42")
       T.assert_contains(sub_req.json.messages[1].content, "Share the workspace with the parent agent")
       T.assert_contains(sub_req.json.messages[1].content, "ROOT_SUBAGENT_AGENTS")
-      local worker_log = util.join(ws, ".agent/subagents", "")
-      T.assert_true(util.file_exists(worker_log) == false or true)
+      local sub_ids = util.list_dir(util.join(ws, ".agent/subagents")) or {}
+      T.assert_eq(#sub_ids, 1)
+      local worker_log = util.join(ws, ".agent/subagents/" .. sub_ids[1] .. "/worker.log")
+      T.assert_true(util.file_exists(worker_log))
     end)
   end)
 
@@ -461,6 +606,66 @@ return function(T)
         end
       end
       T.assert_eq(notices, 1)
+    end)
+  end)
+
+  T.test("subagent waits for its background sh job before replying", function()
+    T.with_server("tests/fixtures/subagent_bg_job.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-subagent-bg-job")
+      local r = T.run_agent({ "--enable-subagents", "--subagent-wait-ms", "6000", "--background-wait-ms", "4000", "-p", "delegate bg" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 12000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_eq(trim(r.stdout), "PARENT_BG_OK")
+    end)
+  end)
+
+  T.test("recovery adopts a live old worker instead of starting a second one", function()
+    T.with_server("tests/fixtures/subagent_crash_recovery.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-subagent-crash-recovery")
+      local setup = T.run_agent({ "-p", "setup" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 5000,
+      })
+      T.assert_true(setup ~= nil)
+      T.assert_eq(setup.exit_code, 0, setup.stderr)
+      T.assert_eq(trim(setup.stdout), "SETUP_OK")
+      local parent_out = util.join(ws, "parent.out")
+      local parent_err = util.join(ws, "parent.err")
+      local parent, perr = T.proc.spawn({
+        T.interp, T.agent_script, "--enable-subagents", "--cwd", ws, "-p", "delegate",
+      }, {
+        cwd = T.root,
+        env = T.agent_env(server),
+        new_pgroup = true,
+        stdout_path = parent_out,
+        stderr_path = parent_err,
+        keep_files = true,
+      })
+      T.assert_true(parent ~= nil, perr)
+      local marker = util.join(ws, "side_effect.log")
+      T.assert_true(T.wait_until(function()
+        return util.file_exists(marker)
+      end, 6000, 20), "subagent tool did not start")
+      T.proc.kill(parent.pid, 9, false)
+      T.proc.wait(parent, 2000, { kill_on_timeout = false, keep_files = true })
+      local r2 = T.run_agent({
+        "--enable-subagents", "--subagent-wait-ms", "6000", "-p", "continue",
+      }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 12000,
+      })
+      T.assert_true(r2 ~= nil)
+      T.assert_eq(r2.exit_code, 0, r2.stderr)
+      T.assert_eq(trim(r2.stdout), "PARENT_RECOVERED")
+      local side = util.read_file(marker) or ""
+      local _, count = side:gsub("x", "")
+      T.assert_eq(count, 1)
     end)
   end)
 
@@ -814,9 +1019,7 @@ return function(T)
           elseif req.path:match("/chat/completions$") then
             saw_chat = true
             local body = req.body or ""
-            if body:find("hello telegram", 1, true) and body:find("chat_id: 777", 1, true) then
-              saw_update = saw_update or false
-            end
+            assert(body:find("hello telegram", 1, true) and body:find("chat_id: 777", 1, true))
           end
         end
         return saw_update and saw_reply and saw_chat

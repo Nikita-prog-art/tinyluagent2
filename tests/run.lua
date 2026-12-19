@@ -18,7 +18,7 @@ local proc = require("lib.proc")
 local http = require("lib.http")
 
 local root_abs = util.resolve_path(root, util.cwd())
-util.set_state_dir(util.join(root_abs, ".agent"))
+util.set_state_dir(util.join(root_abs, ".tmp/test-agent"))
 
 local interp = arg[-1] or "luajit"
 if interp:find("/", 1, true) and not interp:match("^/") then
@@ -237,6 +237,7 @@ end
 
 -- Load all test modules.
 local files = {
+  "tests/test_util.lua",
   "tests/test_json.lua",
   "tests/test_proc.lua",
   "tests/test_http.lua",

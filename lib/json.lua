@@ -1,4 +1,6 @@
 -- Minimal but strict JSON encoder/decoder for LuaJIT (Lua 5.1).
+local util = require("lib.util")
+
 local M = {}
 
 local null = setmetatable({}, { __tostring = function() return "null" end })
@@ -32,6 +34,7 @@ function M.is_array(t)
 end
 
 local function encode_string(s)
+  s = util.sanitize_utf8(s)
   local out = { '"' }
   for i = 1, #s do
     local b = s:byte(i)

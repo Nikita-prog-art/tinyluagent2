@@ -18,6 +18,9 @@ services:
     # One-shot:                 docker compose -f examples/agent-compose.yaml run --rm agent -p 'task'
     stdin_open: true
     tty: true
+    volumes:
+      # Persist workspace files and .agent state across container runs.
+      - ..:/workspace
     networks:
       - safeproxy_agents
       # - egress   # attach a bridge network when Telegram/internet is needed

@@ -22,6 +22,33 @@ local function notify_path(dir, seq)
   return dir .. "/" .. string.format("notify/%06d.json", seq)
 end
 
+local function worker_pid_path(dir)
+  return dir .. "/worker.pid"
+end
+
+local function lock_path(dir)
+  return dir .. "/lock"
+end
+
+local function read_worker_pid(dir)
+  local data = util.read_file(worker_pid_path(dir))
+  if not data then return nil end
+  return tonumber(tostring(data):match("^%s*(%-?%d+)%s*$"))
+end
+
+local function write_worker_pid(dir, pid)
+  local ok, err = util.write_file(worker_pid_path(dir), tostring(pid))
+  if not ok then util.warn("cannot write worker pid for %s: %s", tostring(dir), tostring(err)) end
+  return ok
+end
+
+local function clear_worker_pid(dir, pid)
+  local current = read_worker_pid(dir)
+  if current and (not pid or current == pid) then
+    os.remove(worker_pid_path(dir))
+  end
+end
+
 local function max_seq_in_dir(dir)
   local names = util.list_dir(dir)
   local max = 0
@@ -120,6 +147,7 @@ function Manager:_recover()
           next_seq = 0,
           pending = {},
           notified = {},
+          wait_skipped = {},
           parent_notify_seen = 0,
           session_id = config.session_id
             or (self.llm_config.session_id and (self.llm_config.session_id .. ":" .. id))
@@ -140,6 +168,12 @@ function Manager:_recover()
             end
           end
         end
+        local live_pid = read_worker_pid(dir)
+        if live_pid and proc.is_worker_pid(live_pid, dir) then
+          sub.external_worker_pid = live_pid
+        else
+          if live_pid then clear_worker_pid(dir, live_pid) end
+        end
         local cok, cerr = self:_ensure_config_file(sub)
         if not cok then
           util.warn("cannot update recovered subagent %s config: %s", id, tostring(cerr))
@@ -148,9 +182,27 @@ function Manager:_recover()
         self.order[#self.order + 1] = id
         recovered = recovered + 1
         if needs_worker then
-          local job, werr = self:_start_worker(sub)
-          if not job then
-            util.warn("cannot restart recovered subagent %s worker: %s", id, tostring(werr))
+          local lock = util.lock_file(lock_path(dir), 5000)
+          if lock then
+            local pid = read_worker_pid(dir)
+            if pid and proc.is_worker_pid(pid, dir) then
+              sub.external_worker_pid = pid
+              util.info("adopting live worker pid %s for recovered subagent %s", tostring(pid), id)
+            else
+              if pid then clear_worker_pid(dir, pid) end
+              sub.external_worker_pid = nil
+              local job, werr = self:_start_worker(sub)
+              if not job then
+                util.warn("cannot restart recovered subagent %s worker: %s", id, tostring(werr))
+              end
+            end
+            util.unlock_file(lock)
+          else
+            util.warn("cannot lock recovered subagent %s mailbox: %s", id, tostring(lock))
+            if not sub.external_worker_pid then
+              local job, werr = self:_start_worker(sub)
+              if not job then util.warn("cannot restart recovered subagent %s worker: %s", id, tostring(werr)) end
+            end
           end
         end
       end
@@ -162,11 +214,12 @@ function Manager:_recover()
 end
 
 function Manager:_write_message(sub, text)
-  sub.next_seq = sub.next_seq + 1
-  local seq = sub.next_seq
+  local seq = sub.next_seq + 1
   local ok, err = util.write_json_file(inbox_path(sub.dir, seq), { seq = seq, text = text })
   if not ok then return nil, err end
+  sub.next_seq = seq
   sub.pending[seq] = true
+  sub.wait_skipped[seq] = nil
   return seq
 end
 
@@ -196,7 +249,9 @@ function Manager:_start_worker(sub)
   if not job then return nil, err end
   sub.job = job
   sub.worker_pid = job.pid
+  sub.external_worker_pid = nil
   sub.worker_started_ms = util.now_ms()
+  write_worker_pid(sub.dir, job.pid)
   util.debug("started subagent %s worker pid %s", sub.id, tostring(job.pid))
   return job
 end
@@ -207,6 +262,8 @@ function Manager:_ensure_config_file(sub)
     model = self.llm_config.model,
     timeout_ms = self.llm_config.timeout_ms,
     max_tokens = self.llm_config.max_tokens,
+    background_wait_ms = self.config.background_wait_ms,
+    subagent_wait_ms = self.config.subagent_wait_ms,
     stream = self.llm_config.stream,
     retries = self.llm_config.retries,
     retry_delay_ms = self.llm_config.retry_delay_ms,
@@ -259,6 +316,7 @@ function Manager:create(task, fork, context, opts)
     next_seq = 0,
     pending = {},
     notified = {},
+    wait_skipped = {},
     parent_notify_seen = 0,
     session_id = self.llm_config.session_id and (self.llm_config.session_id .. ":" .. id)
       or ("subagent:" .. id),
@@ -302,17 +360,11 @@ end
 
 function Manager:_consume_response(sub, seq, response)
   sub.pending[seq] = nil
+  sub.wait_skipped[seq] = nil
   sub.notified[seq] = true
 end
 
--- Reaps a finished worker and synthesizes failures for any messages it never
--- answered, so callers never wait forever on a crashed worker.
-function Manager:_sync_worker(sub)
-  if not sub.job then return end
-  local done = proc.check(sub.job)
-  if not done then return end
-  local log_path = util.join(sub.dir, "worker.log")
-  sub.job = nil
+function Manager:_fail_unanswered(sub, reason)
   local pending_seqs = {}
   for seq in pairs(sub.pending) do pending_seqs[#pending_seqs + 1] = seq end
   table.sort(pending_seqs)
@@ -321,7 +373,7 @@ function Manager:_sync_worker(sub)
       local ok = util.write_json_file(response_path(sub.dir, seq), {
         seq = seq,
         ok = false,
-        error = "subagent worker exited before replying; see " .. log_path,
+        error = reason,
       })
       if ok then
         util.warn("subagent %s worker exited without response for message %d", sub.id, seq)
@@ -330,61 +382,105 @@ function Manager:_sync_worker(sub)
   end
 end
 
+function Manager:_sync_worker(sub)
+  if sub.job then
+    local done = proc.check(sub.job)
+    if done then
+      local log_path = util.join(sub.dir, "worker.log")
+      local pid = sub.job.pid
+      sub.job = nil
+      clear_worker_pid(sub.dir, pid)
+      self:_fail_unanswered(sub, "subagent worker exited before replying; see " .. log_path)
+    end
+  end
+  if not sub.job and sub.external_worker_pid then
+    local pid = sub.external_worker_pid
+    if not proc.is_worker_pid(pid, sub.dir) then
+      sub.external_worker_pid = nil
+      clear_worker_pid(sub.dir, pid)
+      local log_path = util.join(sub.dir, "worker.log")
+      self:_fail_unanswered(sub, "subagent worker exited before replying; see " .. log_path)
+    end
+  end
+end
+
+function Manager:_worker_running(sub)
+  if sub.job then
+    if not proc.check(sub.job) then return true end
+    local pid = sub.job.pid
+    sub.job = nil
+    clear_worker_pid(sub.dir, pid)
+  end
+  if sub.external_worker_pid then
+    if proc.is_worker_pid(sub.external_worker_pid, sub.dir) then return true end
+    local pid = sub.external_worker_pid
+    sub.external_worker_pid = nil
+    clear_worker_pid(sub.dir, pid)
+  end
+  local pid = read_worker_pid(sub.dir)
+  if pid and proc.is_worker_pid(pid, sub.dir) then
+    sub.external_worker_pid = pid
+    return true
+  end
+  if pid then clear_worker_pid(sub.dir, pid) end
+  return false
+end
+
 function Manager:send_message(subagent_id, message)
   local sub = self.subs[subagent_id]
   if not sub then return nil, "unknown subagent id '" .. tostring(subagent_id) .. "'" end
   if type(message) ~= "string" or message == "" then
     return nil, "send_message requires a non-empty message"
   end
-  -- Reap a finished worker before queueing a new message, so the worker's
-  -- exit cannot be mistaken for a failure of this new message.
-  self:_sync_worker(sub)
-  local seq, werr = self:_write_message(sub, message)
-  if not seq then return nil, "cannot queue subagent message: " .. tostring(werr) end
-  if sub.job and proc.check(sub.job) then sub.job = nil end
-  if not sub.job then
-    local job, err = self:_start_worker(sub)
-    if not job then return nil, err end
+  local lock = util.lock_file(lock_path(sub.dir), 3000)
+  if not lock then
+    return nil, "cannot lock subagent mailbox for '" .. tostring(subagent_id) .. "'"
   end
-  -- The message is now queued; the worker continues independently and the
-  -- parent will receive the reply through collect_notifications().
+  local call_ok, seq, werr = pcall(function()
+    self:_sync_worker(sub)
+    local written, err = self:_write_message(sub, message)
+    if not written then return nil, "cannot queue subagent message: " .. tostring(err) end
+    if not self:_worker_running(sub) then
+      local job, jerr = self:_start_worker(sub)
+      if not job then return nil, jerr end
+    end
+    return written, nil
+  end)
+  util.unlock_file(lock)
+  if not call_ok then error(seq, 0) end
+  if not seq then return nil, werr end
   return seq
 end
 
 function Manager:collect_notifications()
   local notifications = {}
+  local ack = {}
   local ids = {}
   for id in pairs(self.subs) do ids[#ids + 1] = id end
   table.sort(ids)
   for _, id in ipairs(ids) do
     local sub = self.subs[id]
     self:_sync_worker(sub)
-    local state_changed = false
-    -- Messages that the subagent sent to its parent asynchronously.
-    while true do
-      local seq = sub.parent_notify_seen + 1
-      local path = notify_path(sub.dir, seq)
-      if not util.file_exists(path) then break end
-      local msg, merr = util.read_json_file(path)
-      sub.parent_notify_seen = seq
-      state_changed = true
+    local nseq = sub.parent_notify_seen + 1
+    while util.file_exists(notify_path(sub.dir, nseq)) do
+      local msg, merr = util.read_json_file(notify_path(sub.dir, nseq))
+      ack[#ack + 1] = { sub = id, kind = "message", seq = nseq }
       if msg then
         notifications[#notifications + 1] = {
           kind = "message",
           from = msg.from or id,
-          seq = seq,
+          seq = nseq,
           text = msg.text or "",
         }
       else
-        util.warn("cannot read subagent message %s: %s", path, tostring(merr))
+        util.warn("cannot read subagent message %s: %s", notify_path(sub.dir, nseq), tostring(merr))
       end
+      nseq = nseq + 1
     end
     for seq = 1, sub.next_seq do
       if sub.pending[seq] and not sub.notified[seq] and self:_response_exists(sub, seq) then
         local response = self:_read_response(sub, seq)
         if response then
-          self:_consume_response(sub, seq, response)
-          state_changed = true
           notifications[#notifications + 1] = {
             subagent_id = id,
             seq = seq,
@@ -392,19 +488,49 @@ function Manager:collect_notifications()
             content = response.content,
             error = response.error,
           }
+          ack[#ack + 1] = { sub = id, kind = "response", seq = seq }
         end
       end
     end
-    if state_changed then self:_save_parent_state(sub) end
   end
-  return notifications
+  return notifications, ack
+end
+
+function Manager:ack_notifications(ack)
+  local touched = {}
+  for _, item in ipairs(ack or {}) do
+    local sub = self.subs[item.sub]
+    if sub then
+      if item.kind == "message" then
+        if item.seq > sub.parent_notify_seen then sub.parent_notify_seen = item.seq end
+      elseif item.kind == "response" then
+        self:_consume_response(sub, item.seq)
+      end
+      touched[sub] = true
+    end
+  end
+  for sub in pairs(touched) do
+    self:_save_parent_state(sub)
+  end
 end
 
 function Manager:has_pending()
   for _, sub in pairs(self.subs) do
-    for _ in pairs(sub.pending) do return true end
+    for seq in pairs(sub.pending) do
+      if not sub.wait_skipped[seq] then return true end
+    end
   end
   return false
+end
+
+function Manager:mark_pending_skipped()
+  for _, sub in pairs(self.subs) do
+    for seq in pairs(sub.pending) do
+      if not self:_response_exists(sub, seq) then
+        sub.wait_skipped[seq] = true
+      end
+    end
+  end
 end
 
 function Manager:wait_for_all(timeout_ms)
@@ -417,7 +543,7 @@ function Manager:wait_for_all(timeout_ms)
     local all_ready = true
     for _, sub in pairs(self.subs) do
       for seq in pairs(sub.pending) do
-        if not self:_response_exists(sub, seq) then
+        if not sub.wait_skipped[seq] and not self:_response_exists(sub, seq) then
           all_ready = false
           break
         end
@@ -440,7 +566,21 @@ function Manager:shutdown()
         proc.kill(sub.job.pid, 15, true)
         proc.wait(sub.job, 500, { kill_on_timeout = true, grace_ms = 300, keep_files = true })
       end
+      clear_worker_pid(sub.dir, sub.job.pid)
       sub.job = nil
+    end
+    if sub and sub.external_worker_pid then
+      local pid = sub.external_worker_pid
+      if proc.is_worker_pid(pid, sub.dir) then
+        proc.kill(pid, 15, true)
+        local deadline = util.now_ms() + 500
+        while proc.is_worker_pid(pid, sub.dir) and util.now_ms() < deadline do
+          util.sleep(10)
+        end
+        if proc.is_worker_pid(pid, sub.dir) then proc.kill(pid, 9, true) end
+      end
+      clear_worker_pid(sub.dir, pid)
+      sub.external_worker_pid = nil
     end
   end
 end
@@ -451,6 +591,12 @@ function Manager.worker_main(dir)
   if not config then
     util.error("subagent worker cannot read config: %s", tostring(cerr))
     return 1
+  end
+  local own_pid = util.getpid()
+  write_worker_pid(dir, own_pid)
+  local function cleanup_worker_pid()
+    local current = read_worker_pid(dir)
+    if current == own_pid then os.remove(worker_pid_path(dir)) end
   end
   local workspace = config.workspace or util.cwd()
   util.mkdir_p(util.join(dir, "inbox"))
@@ -488,48 +634,74 @@ function Manager.worker_main(dir)
     messages = messages,
     system_prompt = system.content,
   })
-  local parent_pid = tonumber(config.parent_pid)
   local idle_ms = tonumber(config.idle_ms) or 120000
   local last_activity = util.now_ms()
   local poll_ms = tonumber(os.getenv("AGENT_SUBAGENT_POLL_MS") or "50") or 50
+  local exit_code = 0
+
+  local function inbox_sequences()
+    local names = util.list_dir(util.join(dir, "inbox")) or {}
+    local seqs = {}
+    for _, name in ipairs(names) do
+      local n = tonumber(name:match("^(%d+)%.json$"))
+      if n then seqs[#seqs + 1] = n end
+    end
+    table.sort(seqs)
+    return seqs
+  end
+
+  local function read_parent_pid()
+    local cfg = util.read_json_file(util.join(dir, "config.json"))
+    if type(cfg) == "table" then
+      local pid = tonumber(cfg.parent_pid)
+      if pid then return pid end
+    end
+    return tonumber(config.parent_pid)
+  end
 
   while true do
     local processed = false
-    local seq = 1
-    while true do
+    local fatal = false
+    for _, seq in ipairs(inbox_sequences()) do
       local in_path = inbox_path(dir, seq)
-      if not util.file_exists(in_path) then break end
       local out_path = response_path(dir, seq)
-      if not util.file_exists(out_path) then
+      if util.file_exists(in_path) and not util.file_exists(out_path) then
         local msg, merr = util.read_json_file(in_path)
         if not msg then
           util.warn("cannot read subagent inbox %s: %s", in_path, tostring(merr))
         else
           local text = type(msg.text) == "string" and msg.text or ""
           local consumed = { seq }
+          local consumed_set = { [seq] = true }
           local function pump_inbox()
             local texts = {}
-            local next_seq = seq + 1
-            while true do
-              local p_in = inbox_path(dir, next_seq)
-              if not util.file_exists(p_in) then break end
-              local p_out = response_path(dir, next_seq)
-              if not util.file_exists(p_out) then
+            local extras = {}
+            for _, name in ipairs(util.list_dir(util.join(dir, "inbox")) or {}) do
+              local n = tonumber(name:match("^(%d+)%.json$"))
+              if n and not consumed_set[n] and not util.file_exists(response_path(dir, n)) then
+                extras[#extras + 1] = n
+              end
+            end
+            table.sort(extras)
+            for _, n in ipairs(extras) do
+              local p_in = inbox_path(dir, n)
+              if util.file_exists(p_in) and not consumed_set[n] then
                 local extra, xerr = util.read_json_file(p_in)
                 if not extra then
                   util.warn("cannot read subagent inbox %s: %s", p_in, tostring(xerr))
                   break
                 end
-                consumed[#consumed + 1] = next_seq
+                consumed[#consumed + 1] = n
+                consumed_set[n] = true
                 texts[#texts + 1] = type(extra.text) == "string" and extra.text or ""
               end
-              next_seq = next_seq + 1
             end
             return texts
           end
           agent:add_user(text)
           local final, err = agent:run_until_final({
             wait_subagents = false,
+            wait_jobs = true,
             after_tool_calls = pump_inbox,
           })
           local hok, herr = util.write_json_file(history_path, agent.messages)
@@ -542,41 +714,62 @@ function Manager.worker_main(dir)
               response = { seq = consumed_seq, ok = true, content = final }
             end
             local rok, rerr = util.write_json_file(response_path(dir, consumed_seq), response)
-            if not rok then util.warn("cannot write subagent response: %s", tostring(rerr)) end
+            if not rok then
+              util.warn("cannot write subagent response %d: %s", consumed_seq, tostring(rerr))
+              fatal = true
+            end
           end
           processed = true
+          if fatal then
+            exit_code = 1
+            break
+          end
         end
       end
-      seq = seq + 1
     end
+    if exit_code ~= 0 then break end
     if processed then
       last_activity = util.now_ms()
     else
-      if parent_pid and not proc.is_alive(parent_pid) then
-        util.info("subagent parent is gone; exiting")
-        break
-      end
-      if util.now_ms() - last_activity >= idle_ms then
-        -- Re-check the mailbox once before exiting to avoid racing with the
-        -- parent writing a new message at the idle boundary.
-        local has_unanswered = false
-        local seq = 1
-        while util.file_exists(inbox_path(dir, seq)) do
-          if not util.file_exists(response_path(dir, seq)) then
-            has_unanswered = true
-            break
+      local cur_parent = read_parent_pid()
+      local parent_gone = cur_parent and not proc.is_alive(cur_parent)
+      local idle_expired = (util.now_ms() - last_activity >= idle_ms)
+      if parent_gone or idle_expired then
+        local lock = util.lock_file(lock_path(dir), 5000)
+        if lock then
+          local has_unanswered = false
+          for _, seq in ipairs(inbox_sequences()) do
+            if not util.file_exists(response_path(dir, seq)) then
+              has_unanswered = true
+              break
+            end
           end
-          seq = seq + 1
-        end
-        if not has_unanswered then
-          util.info("subagent idle timeout; exiting")
-          break
+          if has_unanswered then
+            util.unlock_file(lock)
+          else
+            local cur_parent2 = read_parent_pid()
+            local gone2 = cur_parent2 and not proc.is_alive(cur_parent2)
+            if gone2 or (util.now_ms() - last_activity >= idle_ms) then
+              if gone2 then
+                util.info("subagent parent is gone; exiting")
+              else
+                util.info("subagent idle timeout; exiting")
+              end
+              -- Keep the mailbox lock held until this process exits so a
+              -- concurrent send_message cannot observe a worker that is
+              -- still alive but already committed to exiting.
+              break
+            end
+            util.unlock_file(lock)
+          end
         end
       end
       util.sleep(poll_ms)
     end
   end
-  return 0
+  pcall(function() agent:shutdown(true) end)
+  cleanup_worker_pid()
+  return exit_code
 end
 
 return Manager

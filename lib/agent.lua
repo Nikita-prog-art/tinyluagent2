@@ -59,7 +59,7 @@ function Agent.new(opts)
 end
 
 function Agent:add_user(content)
-  self.messages[#self.messages + 1] = { role = "user", content = tostring(content) }
+  self.messages[#self.messages + 1] = { role = "user", content = util.sanitize_utf8(tostring(content)) }
 end
 
 function Agent:tool_definitions()
@@ -261,9 +261,11 @@ function Agent:absorb_notifications()
     self.messages[#self.messages + 1] = { role = "user", content = text }
     count = count + 1
   end
+  local ack = {}
   if self.subagents then
-    local sno = self.subagents:collect_notifications()
-    for _, n in ipairs(sno) do
+    local sno, sack = self.subagents:collect_notifications()
+    ack = sack or {}
+    for _, n in ipairs(sno or {}) do
       local content
       if n.kind == "message" then
         content = prompts.subagent_message_notification(n)
@@ -273,6 +275,17 @@ function Agent:absorb_notifications()
       self.messages[#self.messages + 1] = { role = "user", content = content }
       count = count + 1
     end
+  end
+  local can_ack = true
+  if count > 0 and self.on_notifications_pending then
+    local ok, err = self.on_notifications_pending()
+    if ok == false then
+      can_ack = false
+      util.warn("cannot persist session before acknowledging notifications: %s", tostring(err))
+    end
+  end
+  if can_ack and self.subagents and #ack > 0 then
+    self.subagents:ack_notifications(ack)
   end
   return count
 end
@@ -307,6 +320,7 @@ function Agent:handoff(file_path)
   if not data then
     return nil, "cannot read handoff file " .. tostring(file_path) .. ": " .. tostring(err)
   end
+  data = util.sanitize_utf8(data)
   if data == "" then
     return nil, "handoff file is empty: " .. tostring(file_path)
   end
@@ -340,8 +354,6 @@ end
 function Agent:run_until_final(opts)
   opts = opts or {}
   local max_iter = tonumber(opts.max_iterations) or self.max_iterations
-  local waited_for_subagents = false
-  local waited_for_jobs = false
   for iter = 1, max_iter do
     local handoff_applied = false
     local final_content = nil
@@ -351,6 +363,7 @@ function Agent:run_until_final(opts)
     if not resp then return nil, err end
     local msg = resp.message
     self.messages[#self.messages + 1] = msg
+    if opts.on_llm_response then opts.on_llm_response(resp) end
     util.debug("LLM response iteration %d: %d tool call(s), %d bytes", iter,
       msg.tool_calls and #msg.tool_calls or 0, #(msg.content or ""))
 
@@ -385,7 +398,7 @@ function Agent:run_until_final(opts)
         self.messages[#self.messages + 1] = {
           role = "tool",
           tool_call_id = tc.id,
-          content = tostring(result),
+          content = util.sanitize_utf8(tostring(result)),
         }
       end
       if self.handoff_pending then
@@ -409,7 +422,7 @@ function Agent:run_until_final(opts)
             if text ~= nil then
               self.messages[#self.messages + 1] = {
                 role = "user",
-                content = tostring(text),
+                content = util.sanitize_utf8(tostring(text)),
               }
             end
           end
@@ -417,9 +430,9 @@ function Agent:run_until_final(opts)
       end
     else
       local content = msg.content or ""
-      local wait_jobs = opts.wait_jobs and not waited_for_jobs and tools.has_pending_jobs(self)
-      if wait_jobs then
-        waited_for_jobs = true
+      local waited = false
+      if opts.wait_jobs and tools.has_pending_jobs(self) then
+        waited = true
         local timeout = tonumber(self.config.background_wait_ms) or 60000
         local deadline = util.now_ms() + timeout
         util.info("waiting for background jobs before finalizing")
@@ -431,11 +444,12 @@ function Agent:run_until_final(opts)
             role = "user",
             content = string.format("[Background jobs are still running after %dms; not waiting further.]", timeout),
           }
+          tools.mark_pending_jobs_skipped(self)
         end
         self:absorb_notifications()
-      elseif self.enable_subagents and self.subagents and self.subagents:has_pending()
-        and opts.wait_subagents and not waited_for_subagents then
-        waited_for_subagents = true
+      elseif opts.wait_subagents and self.enable_subagents and self.subagents
+        and self.subagents:has_pending() then
+        waited = true
         util.info("waiting for subagents before finalizing")
         local ok, werr = self.subagents:wait_for_all(tonumber(self.config.subagent_wait_ms) or 600000)
         if not ok then
@@ -443,24 +457,33 @@ function Agent:run_until_final(opts)
             role = "user",
             content = "[Waiting for subagents failed: " .. tostring(werr) .. "]",
           }
+          self.subagents:mark_pending_skipped()
         end
         self:absorb_notifications()
-      else
-        final_content = content
       end
+      if not waited then final_content = content end
     end
 
     local notified = false
     if not handoff_applied then
-      notified = self:_maybe_notify_handoff(resp.usage)
+      if final_content ~= nil and iter >= max_iter then
+        notified = false
+      else
+        notified = self:_maybe_notify_handoff(resp.usage)
+      end
     end
-    if final_content ~= nil and not notified then
-      return final_content, {
-        iterations = iter,
-        usage = resp.usage,
-        model = resp.model,
-        streamed = resp.streamed == true,
-      }
+    if final_content ~= nil then
+      if not notified then
+        return final_content, {
+          iterations = iter,
+          usage = resp.usage,
+          model = resp.model,
+          streamed = resp.streamed == true,
+        }
+      end
+      if not resp.streamed and opts.on_final_content then
+        opts.on_final_content(final_content, resp)
+      end
     end
   end
   return nil, string.format("agent exceeded max iterations (%d)", max_iter)

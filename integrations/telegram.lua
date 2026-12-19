@@ -14,8 +14,11 @@ end
 
 local function load_state(ctx)
   local path = ctx.state_path("state.json")
-  local state = ctx.read_json(path)
+  local state, serr = ctx.read_json(path)
   if type(state) ~= "table" then
+    if ctx.file_exists and ctx.file_exists(path) then
+      ctx.warn("cannot read Telegram state %s: %s", path, tostring(serr or "not a table"))
+    end
     state = {}
   end
   state.offset = tonumber(state.offset) or 0

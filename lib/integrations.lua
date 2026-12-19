@@ -72,6 +72,8 @@ function Manager:_make_context(name)
   ctx.write_json = function(path, value, pretty)
     return util.write_json_file(path, value, pretty)
   end
+  ctx.file_exists = util.file_exists
+  ctx.read_file = util.read_file
   ctx.emit = function(msg)
     if type(msg) ~= "table" then return end
     if msg.source == nil then msg.source = name end
@@ -100,6 +102,22 @@ local function validate_tools(mod, name)
       params = { type = "object", properties = {} }
     elseif type(params) ~= "table" then
       return nil, "integration '" .. name .. "' tool '" .. tname .. "' parameters must be a table"
+    end
+    if params.type ~= nil and type(params.type) ~= "string" then
+      return nil, "integration '" .. name .. "' tool '" .. tname .. "' parameters.type must be a string"
+    end
+    if params.properties ~= nil and type(params.properties) ~= "table" then
+      return nil, "integration '" .. name .. "' tool '" .. tname .. "' parameters.properties must be a table"
+    end
+    if params.required ~= nil then
+      if type(params.required) ~= "table" then
+        return nil, "integration '" .. name .. "' tool '" .. tname .. "' parameters.required must be an array"
+      end
+      for _, req in ipairs(params.required) do
+        if type(req) ~= "string" then
+          return nil, "integration '" .. name .. "' tool '" .. tname .. "' parameters.required must contain strings"
+        end
+      end
     end
     tools[tname] = {
       name = tname,
@@ -183,6 +201,15 @@ end
 function Manager:load_path(path)
   local entry, err = self:_load_module(path)
   if not entry then return nil, err end
+
+  -- Stop and detach the old integration before the new module's init runs,
+  -- so old stop handlers cannot overwrite state written by the new init.
+  local old = self.by_name[entry.name] or self.by_path[entry.path]
+  if old then
+    self:_stop_entry(old)
+    self.by_name[old.name] = nil
+    self.by_path[old.path] = nil
+  end
   entry.ctx = self:_make_context(entry.name)
   if entry.module.init then
     local results = { pcall(entry.module.init, entry.ctx) }
@@ -197,14 +224,6 @@ function Manager:load_path(path)
       end)
       return nil, "integration '" .. entry.name .. "' init failed: " .. msg
     end
-  end
-
-  -- Replace an existing integration with the same name or from the same file.
-  local old = self.by_name[entry.name] or self.by_path[entry.path]
-  if old then
-    self:_stop_entry(old)
-    self.by_name[old.name] = nil
-    self.by_path[old.path] = nil
   end
   self.by_name[entry.name] = entry
   self.by_path[entry.path] = entry

@@ -238,6 +238,9 @@ function M.chat(config, messages, tools, opts)
     messages = messages,
     stream = use_stream,
   }
+  if use_stream then
+    payload.stream_options = { include_usage = true }
+  end
   if config.max_tokens then payload.max_tokens = config.max_tokens end
   if tools and #tools > 0 then
     payload.tools = tools
@@ -304,6 +307,12 @@ function M.chat(config, messages, tools, opts)
       if not parser.saw_event then
         return nil, "LLM SSE response contained no data events", true
       end
+      if not parser.done then
+        return nil, "LLM SSE stream ended before [DONE]", not parser_has_output(parser)
+      end
+      if parser.finish_reason == "length" then
+        return nil, "LLM response truncated (finish_reason=length)", false
+      end
       local message, merr = parser_message(parser)
       if not message then return nil, "LLM response: " .. tostring(merr), false end
       return {
@@ -325,6 +334,9 @@ function M.chat(config, messages, tools, opts)
     end
     local choice = choices[1]
     if type(choice) ~= "table" then return nil, "LLM response has malformed choice", false end
+    if choice.finish_reason == "length" then
+      return nil, "LLM response truncated (finish_reason=length)", false
+    end
     local message, merr = normalize_message(choice.message)
     if not message then return nil, "LLM response: " .. tostring(merr), false end
     return {
