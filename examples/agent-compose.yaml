@@ -1,0 +1,28 @@
+# Example: agent on the safeproxy private network.
+# The safeproxy stack must already be running and creating the external
+# `safeproxy_agents` network (see ~/projects/safeproxy/docker-compose.yml).
+services:
+  agent:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: tinyluagent2:local
+    environment:
+      OPENAI_BASE_URL: http://safeproxy:8787/v1
+      OPENAI_API_KEY: unused
+      OPENAI_MODEL: deepseek-flash
+      # Telegram (optional). The container also needs an egress network for
+      # api.telegram.org; the private safeproxy network alone has no internet.
+      # TELEGRAM_BOT_TOKEN: "123456:replace-me"
+    # For an interactive REPL:  docker compose -f examples/agent-compose.yaml run --rm agent
+    # One-shot:                 docker compose -f examples/agent-compose.yaml run --rm agent -p 'task'
+    stdin_open: true
+    tty: true
+    networks:
+      - safeproxy_agents
+      # - egress   # attach a bridge network when Telegram/internet is needed
+networks:
+  safeproxy_agents:
+    external: true
+    name: safeproxy_agents
+  # egress: {}

@@ -1,0 +1,308 @@
+local proc = require("lib.proc")
+local util = require("lib.util")
+local prompts = require("lib.prompts")
+
+local M = {}
+
+local function function_schema(name, description, parameters)
+  return {
+    type = "function",
+    ["function"] = {
+      name = name,
+      description = description,
+      parameters = parameters,
+    },
+  }
+end
+
+function M.definitions(agent)
+  local defs = {}
+
+  defs[#defs + 1] = function_schema(
+    "sh",
+    "Run a shell command. Returns stdout/stderr and exit status. "
+      .. "A foreground command that times out keeps running in the background (logs under .agent/jobs/) and notifies on completion.",
+    {
+      type = "object",
+      properties = {
+        command = { type = "string", description = "Shell command." },
+        wait_ms = {
+          type = "integer",
+          description = "Foreground wait in ms (default 10000); ignored when run_in_background=true.",
+        },
+        run_in_background = {
+          type = "boolean",
+          description = "Start in background immediately and return a job id (default false).",
+        },
+      },
+      required = { "command" },
+    }
+  )
+
+  defs[#defs + 1] = function_schema(
+    "handoff",
+    "Replace the conversation with the system prompt and the contents of file_path. "
+      .. "Write the handoff file first using ordinary tools (for example sh).",
+    {
+      type = "object",
+      properties = {
+        file_path = {
+          type = "string",
+          description = "Handoff file path, relative to the workspace or absolute.",
+        },
+      },
+      required = { "file_path" },
+    }
+  )
+
+  if agent.enable_subagents then
+    defs[#defs + 1] = function_schema(
+      "create_subagent",
+      "Start an asynchronous subagent with its own context and the sh/handoff/send_message tools. "
+        .. "It does not inherit integrations. Returns a subagent_id immediately.",
+      {
+        type = "object",
+        properties = {
+          task = { type = "string", description = "Initial task for the subagent." },
+          fork = {
+            type = "boolean",
+            description = "Copy the current conversation context; allowed only when integrations are disabled (default false).",
+          },
+          cwd = {
+            type = "string",
+            description = "Subagent working directory, relative to the parent workspace or absolute (default: parent workspace).",
+          },
+        },
+        required = { "task" },
+      }
+    )
+  end
+
+  if agent.enable_subagents or agent.parent_id then
+    local desc
+    if agent.enable_subagents then
+      desc = "Queue a message for an existing subagent and return immediately. "
+        .. "Replies arrive later as subagent notifications; a message sent while the subagent is busy "
+        .. "is injected after its current tool calls, or handled as the next turn if it is finishing its reply."
+    else
+      desc = "Queue a message for your parent agent and return immediately. "
+        .. "Its reply or follow-up arrives later as a notification."
+    end
+    defs[#defs + 1] = function_schema(
+      "send_message",
+      desc,
+      {
+        type = "object",
+        properties = {
+          subagent_id = {
+            type = "string",
+            description = agent.enable_subagents and "Id returned by create_subagent." or "Parent agent id.",
+          },
+          message = { type = "string", description = "Message text." },
+        },
+        required = { "subagent_id", "message" },
+      }
+    )
+  end
+
+  if agent.integrations_enabled then
+    local desc = "Invoke a tool from a loaded integration.\n"
+      .. (agent.integration_tools_description or "No integrations loaded.")
+    defs[#defs + 1] = function_schema(
+      "integration_tool",
+      desc,
+      {
+        type = "object",
+        properties = {
+          integration_name = { type = "string", description = "Integration name." },
+          tool_name = { type = "string", description = "Tool name." },
+          arguments = {
+            type = "object",
+            description = "Tool-specific arguments object; top-level extra fields are also accepted.",
+            additionalProperties = true,
+          },
+        },
+        required = { "integration_name", "tool_name" },
+        additionalProperties = true,
+      }
+    )
+
+    defs[#defs + 1] = function_schema(
+      "integration_reload",
+      "Load a new integration or restart a loaded one; path resolves relative to the workspace.",
+      {
+        type = "object",
+        properties = {
+          path = { type = "string", description = "Path to integration.lua or a directory containing it." },
+        },
+        required = { "path" },
+      }
+    )
+  end
+
+  return defs
+end
+
+local function combine_output(result)
+  local out = result.stdout or ""
+  local err = result.stderr or ""
+  local body = out
+  if err ~= "" then
+    if body ~= "" and body:sub(-1) ~= "\n" then body = body .. "\n" end
+    if out ~= "" then body = body .. "[stderr]\n" .. err else body = err end
+  end
+  return util.truncate(body, 200000)
+end
+
+local function status_line(result)
+  local parts = {}
+  if result.timed_out then
+    if result.done then
+      parts[#parts + 1] = string.format("timed out after %dms; process killed", result.duration_ms or 0)
+    else
+      parts[#parts + 1] = string.format("still running after %dms; moved to background", result.duration_ms or 0)
+    end
+  end
+  if result.exit_code ~= nil then
+    parts[#parts + 1] = "exit " .. tostring(result.exit_code)
+  elseif result.signal ~= nil then
+    parts[#parts + 1] = "signal " .. tostring(result.signal)
+  end
+  if #parts == 0 then parts[1] = "finished" end
+  return "[" .. table.concat(parts, "; ") .. "]"
+end
+
+local function job_info(agent, rec, result, extra)
+  local t = {
+    string.format("background job %s (pid %s)", rec.id, tostring(rec.job.pid)),
+  }
+  if extra then t[#t + 1] = extra end
+  t[#t + 1] = "stdout: " .. rec.job.stdout_path
+  t[#t + 1] = "stderr: " .. rec.job.stderr_path
+  if result then
+    t[#t + 1] = "status: " .. status_line(result)
+    if result.duration_ms then
+      t[#t + 1] = "elapsed: " .. util.format_duration(result.duration_ms)
+    end
+    local body = combine_output(result)
+    if body ~= "" then
+      t[#t + 1] = "output:"
+      t[#t + 1] = body
+    end
+  end
+  return table.concat(t, "\n")
+end
+
+function M.sh(agent, args)
+  if type(args) ~= "table" then return "Error: sh arguments must be an object" end
+  local command = args.command
+  if type(command) ~= "string" then return "Error: sh requires a string 'command' argument" end
+  if command:find("\0", 1, true) then return "Error: command contains NUL byte" end
+  local run_bg = args.run_in_background == true
+  local wait_ms = 10000
+  if not run_bg and args.wait_ms ~= nil then
+    wait_ms = tonumber(args.wait_ms)
+    if not wait_ms or wait_ms < 1 then return "Error: wait_ms must be a positive integer" end
+    if wait_ms > 3600000 then wait_ms = 3600000 end
+  end
+
+  local id = util.unique_id("job_")
+  local script = util.join(util.tmp_dir(), "sh-" .. id .. ".sh")
+  local ok, err = util.write_file(script, command)
+  if not ok then return "Error: cannot write shell script: " .. tostring(err) end
+
+  local jobs_dir = util.join(util.state_dir(), "jobs")
+  util.mkdir_p(jobs_dir)
+  local stdout_path = util.join(jobs_dir, id .. ".out")
+  local stderr_path = util.join(jobs_dir, id .. ".err")
+  local job, jerr = proc.spawn({ "/bin/sh", script }, {
+    cwd = agent.workspace,
+    new_pgroup = true,
+    stdout_path = stdout_path,
+    stderr_path = stderr_path,
+    keep_files = true,
+  })
+  if not job then
+    os.remove(script)
+    os.remove(stdout_path)
+    os.remove(stderr_path)
+    return "Error: cannot start shell job: " .. tostring(jerr)
+  end
+  local rec = {
+    id = id,
+    job = job,
+    script = script,
+    notified = false,
+    started_ms = util.now_ms(),
+  }
+
+  if run_bg then
+    agent.jobs[id] = rec
+    return job_info(agent, rec, nil)
+  end
+
+  local result = proc.wait(job, wait_ms, { kill_on_timeout = false, keep_files = true })
+  if result.done then
+    os.remove(script)
+    os.remove(stdout_path)
+    os.remove(stderr_path)
+    local pieces = {}
+    local body = combine_output(result)
+    if body ~= "" then pieces[#pieces + 1] = body end
+    pieces[#pieces + 1] = status_line(result)
+    return table.concat(pieces, "\n")
+  end
+
+  -- The foreground wait expired. Keep the process running as a background job
+  -- instead of killing it; the completion notification will be delivered later.
+  agent.jobs[id] = rec
+  return job_info(agent, rec, result,
+    string.format("foreground wait timed out after %dms; moved to background", wait_ms))
+end
+
+function M.poll_jobs(agent)
+  local notifications = {}
+  local ids = {}
+  for id in pairs(agent.jobs) do ids[#ids + 1] = id end
+  table.sort(ids)
+  for _, id in ipairs(ids) do
+    local rec = agent.jobs[id]
+    if rec and not rec.notified then
+      local done = proc.check(rec.job)
+      if done then
+        local result = proc.wait(rec.job, 1, { kill_on_timeout = false, keep_files = true })
+        rec.notified = true
+        rec.result = result
+        os.remove(rec.script)
+        agent.jobs[id] = nil
+        notifications[#notifications + 1] = prompts.job_notification(id, result)
+      end
+    end
+  end
+  return notifications
+end
+
+function M.has_pending_jobs(agent)
+  return next(agent.jobs) ~= nil
+end
+
+function M.running_jobs(agent)
+  local n = 0
+  for _, rec in pairs(agent.jobs) do
+    if not rec.notified and not proc.check(rec.job) then n = n + 1 end
+  end
+  return n
+end
+
+function M.cleanup_jobs(agent, kill)
+  for id, rec in pairs(agent.jobs) do
+    if kill and not rec.job.done then
+      proc.kill(rec.job.pid, 15, rec.job.new_pgroup)
+      proc.wait(rec.job, 500, { kill_on_timeout = true, grace_ms = 300, keep_files = true })
+    end
+    if kill and rec.script then os.remove(rec.script) end
+    agent.jobs[id] = nil
+  end
+end
+
+return M

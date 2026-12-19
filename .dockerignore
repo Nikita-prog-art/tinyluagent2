@@ -1,0 +1,8 @@
+.git
+.gitignore
+AGENTS.md
+.agent
+.tmp
+tests
+examples
+README.md

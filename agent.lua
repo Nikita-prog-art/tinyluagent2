@@ -1,0 +1,590 @@
+#!/usr/bin/env luajit
+-- tinyluagent2 entry point: one-shot, REPL, and internal subagent worker.
+
+local function script_dir_from_arg0()
+  local p = arg[0]
+  if not p or p == "" or p == "-" then
+    local src = debug and debug.getinfo(1, "S").source
+    if src and src:sub(1, 1) == "@" then p = src:sub(2) end
+  end
+  if not p then return "." end
+  local dir = p:match("^(.*)[/\\][^/\\]+$")
+  return dir or "."
+end
+
+local script_dir = script_dir_from_arg0()
+package.path = script_dir .. "/?.lua;" .. script_dir .. "/?/init.lua;" .. package.path
+
+local ffi = require("lib.cdefs")
+local C = ffi.C
+local bit = require("bit")
+local util = require("lib.util")
+local llm = require("lib.llm")
+local prompts = require("lib.prompts")
+local Agent = require("lib.agent")
+local IntegrationManager = require("lib.integrations")
+local SubagentManager = require("lib.subagent")
+
+local VERSION = "tinyluagent2 0.1.0"
+
+local function eprint(fmt, ...)
+  io.stderr:write(string.format(fmt, ...), "\n")
+  io.stderr:flush()
+end
+
+local function die(msg, code)
+  eprint("error: %s", tostring(msg))
+  os.exit(code or 2)
+end
+
+local function print_help()
+  print([[
+tinyluagent2 - tiny LuaJIT agent
+
+Usage:
+  luajit agent.lua [options] -p 'task'     one-shot
+  luajit agent.lua [options]               REPL (default)
+
+Options:
+  -p, --prompt TEXT          Run one task and exit. Use "-p -" to read stdin.
+  --model NAME               LLM model (env OPENAI_MODEL, default deepseek-chat)
+  --base-url URL             OpenAI-compatible base URL (env OPENAI_BASE_URL)
+  --api-key KEY              Bearer token for the proxy (env OPENAI_API_KEY)
+  --llm-timeout-ms N         LLM request timeout (env AGENT_LLM_TIMEOUT_MS)
+  --llm-retries N            Retries for failed LLM requests (env AGENT_LLM_RETRIES, default 2)
+  --llm-retry-delay-ms N     Base delay between LLM retries (env AGENT_LLM_RETRY_DELAY_MS, default 200)
+  --stream / --no-stream     Enable/disable SSE streaming (default enabled; env AGENT_STREAM=0 disables)
+  --max-iterations N         Max agent loop iterations (default 100)
+  --enable-subagents         Add create_subagent and send_message tools
+  --integrations             Add integration_tool and integration_reload tools
+  --integration PATH         Load an integration at startup (implies --integrations)
+  --cwd DIR                  Workspace directory (default current directory)
+  --system-prompt TEXT       Extra instructions appended to the system prompt
+  --system-file FILE         Read extra instructions from a file
+  --main-agent-load LIST     Comma-separated files read only by the main agent, in order (re-read after handoff)
+  --background-wait-ms N     One-shot wait for background sh jobs (default 60000)
+  --subagent-wait-ms N       One-shot wait for async subagents (default 600000)
+  --subagent-idle-ms N       Subagent worker idle timeout
+  --log-level LEVEL          debug|info|warn|error (env AGENT_LOG_LEVEL)
+  --log-file FILE            Append logs to a file instead of stderr
+  -h, --help                 Show this help
+  --version                  Show version
+
+Integrations only work in REPL mode. Unknown arguments are errors.
+]])
+end
+
+local function read_all_stdin()
+  return io.read("*a")
+end
+
+local function parse_args(argv)
+  local opts = {
+    integration_paths = {},
+    integrations_enabled = false,
+    enable_subagents = false,
+    main_agent_load = {},
+  }
+  local function add_main_agent_load(value, flag)
+    if not value or value == "" then die("missing value for " .. flag) end
+    local n = 0
+    for part in value:gmatch("[^,]+") do
+      local trimmed = part:match("^%s*(.-)%s*$")
+      if trimmed ~= "" then
+        opts.main_agent_load[#opts.main_agent_load + 1] = trimmed
+        n = n + 1
+      end
+    end
+    if n == 0 then die(flag .. " requires at least one file") end
+  end
+  local i = 1
+  local function need(flag)
+    local v = argv[i + 1]
+    if v == nil then die("missing value for " .. flag) end
+    i = i + 1
+    return v
+  end
+  while i <= #argv do
+    local a = argv[i]
+    if a == "-h" or a == "--help" then
+      print_help()
+      os.exit(0)
+    elseif a == "--version" then
+      print(VERSION)
+      os.exit(0)
+    elseif a == "-p" or a == "--prompt" then
+      opts.prompt = need(a)
+    elseif a:match("^%-%-prompt=") then
+      opts.prompt = a:sub(#"--prompt=" + 1)
+    elseif a == "--model" then
+      opts.model = need(a)
+    elseif a:match("^%-%-model=") then
+      opts.model = a:sub(#"--model=" + 1)
+    elseif a == "--base-url" then
+      opts.base_url = need(a)
+    elseif a:match("^%-%-base%-url=") then
+      opts.base_url = a:sub(#"--base-url=" + 1)
+    elseif a == "--api-key" then
+      opts.api_key = need(a)
+    elseif a:match("^%-%-api%-key=") then
+      opts.api_key = a:sub(#"--api-key=" + 1)
+    elseif a == "--llm-timeout-ms" then
+      opts.llm_timeout_ms = tonumber(need(a))
+      if not opts.llm_timeout_ms then die("--llm-timeout-ms must be a number") end
+    elseif a == "--llm-retries" then
+      opts.llm_retries = tonumber(need(a))
+      if not opts.llm_retries then die("--llm-retries must be a number") end
+    elseif a == "--llm-retry-delay-ms" then
+      opts.llm_retry_delay_ms = tonumber(need(a))
+      if not opts.llm_retry_delay_ms then die("--llm-retry-delay-ms must be a number") end
+    elseif a == "--stream" then
+      opts.stream = true
+    elseif a == "--no-stream" then
+      opts.stream = false
+    elseif a == "--max-iterations" then
+      opts.max_iterations = tonumber(need(a))
+      if not opts.max_iterations then die("--max-iterations must be a number") end
+    elseif a == "--enable-subagents" then
+      opts.enable_subagents = true
+    elseif a == "--integrations" then
+      opts.integrations_enabled = true
+    elseif a == "--integration" then
+      opts.integrations_enabled = true
+      local p = need(a)
+      if p == "" then die("--integration requires a path") end
+      opts.integration_paths[#opts.integration_paths + 1] = p
+    elseif a:match("^%-%-integration=") then
+      opts.integrations_enabled = true
+      local p = a:sub(#"--integration=" + 1)
+      if p == "" then die("--integration requires a path") end
+      opts.integration_paths[#opts.integration_paths + 1] = p
+    elseif a == "--cwd" then
+      opts.cwd = need(a)
+    elseif a == "--system-prompt" then
+      opts.system_prompt = need(a)
+    elseif a == "--system-file" then
+      local f = need(a)
+      local data, err = util.read_file(f)
+      if not data then die("cannot read --system-file: " .. tostring(err)) end
+      opts.system_prompt = data
+    elseif a == "--main-agent-load" then
+      add_main_agent_load(need(a), a)
+    elseif a:match("^%-%-main%-agent%-load=") then
+      add_main_agent_load(a:sub(#"--main-agent-load=" + 1), "--main-agent-load")
+    elseif a == "--background-wait-ms" then
+      opts.background_wait_ms = tonumber(need(a))
+      if not opts.background_wait_ms then die("--background-wait-ms must be a number") end
+    elseif a == "--subagent-wait-ms" then
+      opts.subagent_wait_ms = tonumber(need(a))
+      if not opts.subagent_wait_ms then die("--subagent-wait-ms must be a number") end
+    elseif a == "--subagent-idle-ms" then
+      opts.subagent_idle_ms = tonumber(need(a))
+      if not opts.subagent_idle_ms then die("--subagent-idle-ms must be a number") end
+    elseif a == "--log-level" then
+      opts.log_level = need(a)
+    elseif a == "--log-file" then
+      opts.log_file = need(a)
+    elseif a:sub(1, 1) == "-" then
+      die("unknown option: " .. a)
+    else
+      die("unexpected argument: " .. a .. " (use -p for a one-shot prompt)")
+    end
+    i = i + 1
+  end
+  return opts
+end
+
+-- Internal subagent worker mode. Handled before normal CLI validation so the
+-- worker receives no integrations or subagent flags.
+if arg[1] == "--subagent-worker" or (arg[1] and arg[1]:match("^%-%-subagent%-worker=")) then
+  local dir
+  if arg[1] == "--subagent-worker" then
+    dir = arg[2]
+  else
+    dir = arg[1]:sub(#"--subagent-worker=" + 1)
+  end
+  if not dir or dir == "" then die("--subagent-worker requires a directory") end
+  local code = SubagentManager.worker_main(dir)
+  os.exit(code or 0)
+end
+
+local opts = parse_args(arg)
+local workspace = util.resolve_path(opts.cwd or util.cwd(), util.cwd())
+local state_dir = os.getenv("AGENT_STATE_DIR")
+if state_dir and state_dir ~= "" then
+  state_dir = util.resolve_path(state_dir, workspace)
+else
+  state_dir = util.join(workspace, ".agent")
+end
+util.set_state_dir(state_dir)
+local main_load_files = {}
+for _, raw in ipairs(opts.main_agent_load or {}) do
+  local path = util.resolve_path(raw, workspace)
+  local data, rerr = util.read_file(path)
+  if not data then
+    die("cannot read --main-agent-load file '" .. raw .. "': " .. tostring(rerr))
+  end
+  main_load_files[#main_load_files + 1] = path
+end
+if opts.log_level then util.set_log_level(opts.log_level) end
+if opts.log_file then
+  local ok, err = pcall(util.set_log_file, opts.log_file)
+  if not ok then die("cannot open log file: " .. tostring(err)) end
+end
+
+local defaults = llm.defaults()
+local llm_config = {
+  base_url = opts.base_url or defaults.base_url,
+  api_key = opts.api_key or defaults.api_key,
+  model = opts.model or defaults.model,
+  timeout_ms = opts.llm_timeout_ms or defaults.timeout_ms,
+  max_tokens = defaults.max_tokens,
+  stream = opts.stream,
+  retries = opts.llm_retries or defaults.retries,
+  retry_delay_ms = opts.llm_retry_delay_ms or defaults.retry_delay_ms,
+  session_id = util.unique_id("main_"),
+}
+if llm_config.stream == nil then llm_config.stream = defaults.stream end
+local agent_config = {
+  background_wait_ms = opts.background_wait_ms or tonumber(util.getenv("AGENT_BACKGROUND_WAIT_MS", "60000")),
+  subagent_wait_ms = opts.subagent_wait_ms or tonumber(util.getenv("AGENT_SUBAGENT_WAIT_MS", "600000")),
+  subagent_idle_ms = opts.subagent_idle_ms or tonumber(util.getenv("AGENT_SUBAGENT_IDLE_MS", "120000")),
+}
+local max_iterations = opts.max_iterations or tonumber(util.getenv("AGENT_MAX_ITERATIONS", "100")) or 100
+
+local is_one_shot = opts.prompt ~= nil
+if is_one_shot and (opts.integrations_enabled or #opts.integration_paths > 0) then
+  die("integrations only work in REPL mode; remove -p/--prompt")
+end
+
+if is_one_shot and opts.prompt == "-" then
+  opts.prompt = read_all_stdin()
+end
+
+local incoming = {}
+local integration_manager
+if opts.integrations_enabled then
+  integration_manager = IntegrationManager.new({
+    workspace = workspace,
+    state_dir = util.join(state_dir, "integrations"),
+    on_message = function(msg)
+      incoming[#incoming + 1] = msg
+    end,
+  })
+  for _, path in ipairs(opts.integration_paths) do
+    local entry, err = integration_manager:reload(path)
+    if not entry then
+      integration_manager:stop_all()
+      die("cannot load integration: " .. tostring(err))
+    end
+  end
+end
+
+local subagent_manager
+if opts.enable_subagents then
+  local agent_script = util.resolve_path(arg[0] or "agent.lua", util.cwd())
+  subagent_manager = SubagentManager.new({
+    workspace = workspace,
+    state_dir = util.join(state_dir, "subagents"),
+    llm_config = llm_config,
+    config = agent_config,
+    agent_script = agent_script,
+    luajit = (arg[-1] and arg[-1]:find("/", 1, true))
+      and util.resolve_path(arg[-1], util.cwd()) or (arg[-1] or "luajit"),
+    max_iterations = max_iterations,
+    idle_ms = agent_config.subagent_idle_ms,
+  })
+end
+
+local system_prompt = prompts.main({
+  workspace = workspace,
+  enable_subagents = opts.enable_subagents,
+  integrations_enabled = opts.integrations_enabled,
+  integrations_description = integration_manager and integration_manager:describe() or nil,
+})
+if opts.system_prompt and opts.system_prompt ~= "" then
+  system_prompt = system_prompt .. "\n\nAdditional instructions:\n" .. opts.system_prompt
+end
+
+local agent = Agent.new({
+  workspace = workspace,
+  llm_config = llm_config,
+  config = agent_config,
+  max_iterations = max_iterations,
+  enable_subagents = opts.enable_subagents,
+  integrations_enabled = opts.integrations_enabled,
+  integrations = integration_manager,
+  subagents = subagent_manager,
+  session_id = llm_config.session_id,
+  system_prompt = system_prompt,
+  main_load_files = main_load_files,
+})
+
+local function cleanup()
+  if integration_manager then
+    pcall(function() integration_manager:stop_all() end)
+  end
+  pcall(function() agent:shutdown(true) end)
+end
+
+local streamed_chars = 0
+local streamed_last = ""
+
+local function reset_stream_output()
+  streamed_chars = 0
+  streamed_last = ""
+end
+
+local function stream_delta(kind, text)
+  if kind ~= "content" or type(text) ~= "string" or text == "" then return end
+  io.stdout:write(text)
+  io.stdout:flush()
+  streamed_chars = streamed_chars + #text
+  streamed_last = text:sub(-1)
+end
+
+local function finish_stream_output()
+  if streamed_chars > 0 then
+    if streamed_last ~= "\n" then
+      io.stdout:write("\n")
+      io.stdout:flush()
+    end
+    streamed_chars = 0
+    streamed_last = ""
+  end
+end
+
+local function run_one_shot()
+  reset_stream_output()
+  local final, meta = agent:run_turn(opts.prompt, {
+    wait_subagents = true,
+    wait_jobs = true,
+    on_delta = stream_delta,
+  })
+  if final == nil then
+    finish_stream_output()
+    eprint("error: %s", tostring(meta))
+    cleanup()
+    os.exit(1)
+  end
+  if meta and meta.streamed then
+    finish_stream_output()
+  else
+    finish_stream_output()
+    io.stdout:write(final)
+    if final == "" or final:sub(-1) ~= "\n" then io.stdout:write("\n") end
+    io.stdout:flush()
+  end
+  cleanup()
+  os.exit(0)
+end
+
+if is_one_shot then
+  run_one_shot()
+end
+
+-- ------------------------------- REPL ----------------------------------
+local stdin_buf = ""
+local stdin_eof = false
+local running = true
+local need_prompt = true
+local stdin_tty = util.is_tty(0)
+
+local function write_out(text)
+  if text == nil then return end
+  io.stdout:write(tostring(text))
+  if tostring(text):sub(-1) ~= "\n" then io.stdout:write("\n") end
+  io.stdout:flush()
+end
+
+local function assistant_turn(content, turn_opts)
+  local o = {}
+  for k, v in pairs(turn_opts or { wait_subagents = false }) do o[k] = v end
+  o.on_delta = stream_delta
+  reset_stream_output()
+  local final, meta = agent:run_turn(content, o)
+  if final == nil then
+    finish_stream_output()
+    eprint("error: %s", tostring(meta))
+    return nil
+  end
+  if meta and meta.streamed then
+    finish_stream_output()
+  else
+    finish_stream_output()
+    write_out(final)
+  end
+  return final
+end
+
+local function poll_stdin()
+  local pfd = ffi.new("struct pollfd")
+  pfd.fd = 0
+  pfd.events = 1 -- POLLIN
+  pfd.revents = 0
+  local n = C.poll(pfd, 1, 50)
+  if n > 0 then
+    local buf = ffi.new("uint8_t[4096]")
+    local r = C.read(0, buf, 4096)
+    if r > 0 then
+      stdin_buf = stdin_buf .. ffi.string(buf, r)
+    elseif r == 0 then
+      stdin_eof = true
+    end
+  elseif n < 0 then
+    local e = ffi.errno()
+    if e ~= 4 then util.sleep(10) end -- EINTR
+  end
+end
+
+local function drain_stdin_lines()
+  local lines = {}
+  while true do
+    local nl = stdin_buf:find("\n", 1, true)
+    if not nl then break end
+    local line = stdin_buf:sub(1, nl - 1):gsub("\r$", "")
+    stdin_buf = stdin_buf:sub(nl + 1)
+    lines[#lines + 1] = line
+  end
+  if stdin_eof and stdin_buf ~= "" then
+    lines[#lines + 1] = stdin_buf:gsub("\r$", "")
+    stdin_buf = ""
+  end
+  return lines
+end
+
+local function help_text()
+  local t = {
+    "REPL commands:",
+    "  /help              show this help",
+    "  /exit, /quit       leave the REPL",
+    "  /handoff FILE      replace conversation with FILE contents",
+    "  /reset             clear conversation history (keeps the system prompt)",
+    "  /integrations      list loaded integrations and their tools",
+  }
+  if integration_manager then
+    local extra = integration_manager:commands_help()
+    if extra ~= "" then
+      t[#t + 1] = "Integration commands:"
+      t[#t + 1] = extra
+    end
+  end
+  return table.concat(t, "\n")
+end
+
+local function reset_agent_messages()
+  local system = agent.messages[1] and agent.messages[1].role == "system"
+    and agent.messages[1]
+    or { role = "system", content = system_prompt }
+  agent.messages = { system }
+  agent.handoff_pending = nil
+  write_out("Conversation reset.")
+end
+
+local function handle_repl_line(line)
+  if line:match("^%s*$") then return end
+  if line:sub(1, 1) ~= "/" then
+    assistant_turn(line, { wait_subagents = false })
+    return
+  end
+  local cmd, arg = line:match("^/(%S+)%s*(.-)%s*$")
+  cmd = cmd and cmd:lower() or ""
+  if cmd == "exit" or cmd == "quit" then
+    running = false
+  elseif cmd == "help" then
+    write_out(help_text())
+  elseif cmd == "handoff" then
+    local ok, err = agent:handoff(arg)
+    if ok then write_out("Handoff loaded.") else write_out("Handoff failed: " .. tostring(err)) end
+  elseif cmd == "reset" then
+    reset_agent_messages()
+  elseif cmd == "integrations" then
+    if integration_manager then write_out(integration_manager:describe())
+    else write_out("Integrations are not enabled.") end
+  else
+    local handled, result
+    if integration_manager then
+      handled, result = integration_manager:handle_command(cmd, arg)
+    end
+    if handled then
+      write_out(result or "ok")
+    else
+      write_out("Unknown command: /" .. cmd .. " (try /help)")
+    end
+  end
+end
+
+local function deliver_incoming(msg)
+  local content
+  if msg.source == "telegram" then
+    content = prompts.telegram_message(msg)
+  else
+    content = string.format("[Integration message source=%s]\n%s",
+      tostring(msg.source or "unknown"), tostring(msg.text or ""))
+  end
+  util.info("incoming message from %s (chat %s)", tostring(msg.source or "unknown"), tostring(msg.chat_id or "-"))
+  assistant_turn(content, { wait_subagents = false })
+end
+
+local function background_step()
+  local n = agent:absorb_notifications()
+  if n > 0 then
+    util.info("processing %d background notification(s)", n)
+    assistant_turn(nil, { wait_subagents = false })
+    return true
+  end
+  return false
+end
+
+if stdin_tty then
+  util.info("tinyluagent REPL (%s). /help for commands, /exit to quit.", VERSION)
+end
+
+while running do
+  if need_prompt and stdin_tty then
+    io.stdout:write("> ")
+    io.stdout:flush()
+    need_prompt = false
+  end
+
+  local did_work = false
+
+  if integration_manager then
+    integration_manager:poll()
+    if #incoming > 0 then
+      local msg = table.remove(incoming, 1)
+      deliver_incoming(msg)
+      did_work = true
+      need_prompt = true
+    end
+  end
+
+  if not did_work then
+    poll_stdin()
+    local lines = drain_stdin_lines()
+    if #lines > 0 then
+      for _, line in ipairs(lines) do
+        handle_repl_line(line)
+        if not running then break end
+      end
+      did_work = true
+      need_prompt = true
+    end
+  end
+
+  if not did_work then
+    if background_step() then
+      did_work = true
+      need_prompt = true
+    end
+  end
+
+  if not did_work and stdin_eof and #incoming == 0 then
+    -- Piped input ended without /exit; leave cleanly after processing what
+    -- was queued.
+    running = false
+  end
+end
+
+cleanup()
+os.exit(0)

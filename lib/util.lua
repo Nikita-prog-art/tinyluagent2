@@ -1,0 +1,326 @@
+local ffi = require("lib.cdefs")
+local C = ffi.C
+local bit = require("bit")
+
+local M = {}
+
+local LOG_LEVELS = { debug = 10, info = 20, warn = 30, error = 40 }
+local log_level = LOG_LEVELS[(os.getenv("AGENT_LOG_LEVEL") or "info"):lower()] or 20
+local log_fd = io.stderr
+local start_wall = os.time()
+local state_root = nil
+
+function M.set_state_dir(path)
+  state_root = path
+end
+
+function M.state_dir()
+  if state_root then return state_root end
+  local env_dir = os.getenv("AGENT_STATE_DIR")
+  if env_dir and env_dir ~= "" then
+    state_root = env_dir
+  else
+    state_root = M.abs_path(".agent")
+  end
+  return state_root
+end
+
+function M.tmp_dir()
+  local d = M.join(M.state_dir(), "tmp")
+  M.mkdir_p(d)
+  return d
+end
+
+function M.state_path(...)
+  local parts = { M.state_dir() }
+  for i = 1, select("#", ...) do parts[#parts + 1] = select(i, ...) end
+  return table.concat(parts, "/")
+end
+
+function M.set_log_level(level)
+  log_level = LOG_LEVELS[(level or "info"):lower()] or 20
+end
+
+function M.set_log_file(path)
+  if path then
+    local f, err = io.open(path, "ab")
+    if not f then error(err) end
+    log_fd = f
+  else
+    log_fd = io.stderr
+  end
+end
+
+function M.log(level, fmt, ...)
+  local n = LOG_LEVELS[level] or 20
+  if n < log_level then return end
+  local msg = select("#", ...) > 0 and string.format(fmt, ...) or fmt
+  log_fd:write(string.format("[%s] %s\n", level:upper(), msg))
+  log_fd:flush()
+end
+
+function M.debug(fmt, ...) M.log("debug", fmt, ...) end
+function M.info(fmt, ...) M.log("info", fmt, ...) end
+function M.warn(fmt, ...) M.log("warn", fmt, ...) end
+function M.error(fmt, ...) M.log("error", fmt, ...) end
+
+function M.is_tty(fd)
+  return C.isatty(fd or 0) == 1
+end
+
+function M.getpid()
+  return tonumber(C.getpid())
+end
+
+function M.getppid()
+  return tonumber(C.getppid())
+end
+
+function M.now_ms()
+  local ts = ffi.new("struct timespec")
+  if C.clock_gettime(1, ts) == 0 then
+    return tonumber(ts.tv_sec) * 1000 + math.floor(tonumber(ts.tv_nsec) / 1000000)
+  end
+  return tonumber(os.clock()) * 1000
+end
+
+function M.sleep(ms)
+  if not ms or ms <= 0 then return end
+  local req = ffi.new("struct timespec")
+  local rem = ffi.new("struct timespec")
+  req.tv_sec = math.floor(ms / 1000)
+  req.tv_nsec = math.floor((ms % 1000) * 1000000)
+  while C.nanosleep(req, rem) ~= 0 do
+    local e = ffi.errno()
+    if e ~= 4 then break end -- EINTR
+    req = rem
+  end
+end
+
+function M.ignore_sigpipe()
+  -- SIG_IGN is (void (*)(int))1 on Linux/glibc/musl.
+  C.signal(13, ffi.cast("sighandler_t", 1))
+end
+
+function M.setenv(name, value)
+  if value == nil then
+    return C.unsetenv(name) == 0
+  end
+  return C.setenv(name, tostring(value), 1) == 0
+end
+
+function M.getenv(name, default)
+  local v = os.getenv(name)
+  if v == nil or v == "" then return default end
+  return v
+end
+
+function M.write_file(path, data)
+  local f, err = io.open(path, "wb")
+  if not f then return nil, err end
+  local ok, werr = f:write(data)
+  f:close()
+  if not ok then return nil, werr end
+  return true
+end
+
+function M.read_file(path)
+  local f, err = io.open(path, "rb")
+  if not f then return nil, err end
+  local data = f:read("*a")
+  f:close()
+  return data
+end
+
+function M.file_exists(path)
+  local f = io.open(path, "rb")
+  if f then f:close(); return true end
+  return false
+end
+
+function M.is_dir(path)
+  if not path or path == "" then return false end
+  local d = C.opendir(path)
+  if d == nil then return false end
+  C.closedir(d)
+  return true
+end
+
+function M.mkdir_p(path)
+  if not path or path == "" or path == "." then return true end
+  path = M.strip_trailing_slash(path)
+  local built = ""
+  if path:sub(1, 1) == "/" then built = "/" end
+  for part in path:gmatch("[^/]+") do
+    if built == "" or built == "/" then
+      built = built .. part
+    else
+      built = built .. "/" .. part
+    end
+    local r = C.mkdir(built, 493) -- 0755
+    if r ~= 0 and ffi.errno() ~= 17 then -- EEXIST
+      return nil, string.format("mkdir %s: %s", built, ffi.string(C.strerror(ffi.errno())))
+    end
+  end
+  return true
+end
+
+function M.cwd()
+  local buf = ffi.new("char[4096]")
+  local p = C.getcwd(buf, 4096)
+  if not p then return nil, "getcwd failed" end
+  return ffi.string(p)
+end
+
+function M.strip_trailing_slash(path)
+  if #path > 1 then
+    path = path:gsub("/+$", "")
+    if path == "" then path = "/" end
+  end
+  return path
+end
+
+function M.abs_path(path, base)
+  if not path or path == "" then return path end
+  if path:sub(1, 1) ~= "/" then
+    path = (base or M.cwd()) .. "/" .. path
+  end
+  local parts = {}
+  for part in path:gmatch("[^/]+") do
+    if part == "." then
+      -- skip
+    elseif part == ".." then
+      if #parts > 0 then table.remove(parts) end
+    else
+      parts[#parts + 1] = part
+    end
+  end
+  return "/" .. table.concat(parts, "/")
+end
+
+function M.realpath(path)
+  if not path then return nil end
+  local buf = ffi.new("char[4096]")
+  local p = C.realpath(path, buf)
+  if p ~= nil then return ffi.string(p) end
+  return nil
+end
+
+function M.resolve_path(path, base)
+  local abs = M.abs_path(path, base)
+  return M.realpath(abs) or abs
+end
+
+function M.basename(path)
+  return (path:gsub("/+$", ""):match("([^/]+)$")) or path
+end
+
+function M.dirname(path)
+  path = M.strip_trailing_slash(path)
+  local dir = path:match("^(.*)/[^/]*$")
+  if not dir or dir == "" then return "/" end
+  return dir
+end
+
+function M.join(a, b)
+  if not a or a == "" then return b end
+  if not b or b == "" then return a end
+  if a:sub(-1) == "/" then return a .. b end
+  return a .. "/" .. b
+end
+
+function M.sanitize_name(name)
+  return (tostring(name):gsub("[^%w_%-]", "_"))
+end
+
+function M.truncate(s, max)
+  if not s then return "" end
+  if #s <= max then return s end
+  return s:sub(1, max) .. string.format("\n... [truncated %d bytes]", #s - max)
+end
+
+function M.random_bytes(n)
+  local f = io.open("/dev/urandom", "rb")
+  if f then
+    local b = f:read(n)
+    f:close()
+    if b and #b == n then return b end
+  end
+  local t = {}
+  for i = 1, n do
+    t[i] = string.char(math.random(0, 255))
+  end
+  return table.concat(t)
+end
+
+function M.random_int(lo, hi)
+  local span = hi - lo
+  if span <= 0 then return lo end
+  local n = 0
+  local bytes = M.random_bytes(6)
+  for i = 1, #bytes do
+    n = n * 256 + bytes:byte(i)
+  end
+  return lo + (n % (span + 1))
+end
+
+function M.unique_id(prefix)
+  local bytes = M.random_bytes(4)
+  local hex = bytes:gsub(".", function(c) return string.format("%02x", c:byte()) end)
+  return string.format("%s%s%04d", prefix or "", hex, M.now_ms() % 10000)
+end
+
+function M.write_atomic(path, data)
+  local dir = M.dirname(path)
+  local ok, err = M.mkdir_p(dir)
+  if not ok then return nil, err end
+  local tmp = path .. ".tmp." .. M.unique_id("")
+  local ok2, err2 = M.write_file(tmp, data)
+  if not ok2 then return nil, err2 end
+  if C.rename(tmp, path) ~= 0 then
+    local e = ffi.string(C.strerror(ffi.errno()))
+    os.remove(tmp)
+    return nil, e
+  end
+  return true
+end
+
+function M.read_json_file(path)
+  local data, err = M.read_file(path)
+  if not data then return nil, err end
+  local json = require("lib.json")
+  local ok, value = pcall(json.decode, data)
+  if not ok then return nil, "invalid json in " .. path .. ": " .. tostring(value) end
+  return value
+end
+
+function M.write_json_file(path, value, pretty)
+  local json = require("lib.json")
+  return M.write_atomic(path, json.encode(value, pretty))
+end
+
+function M.append_line(path, line)
+  local dir = M.dirname(path)
+  local ok, err = M.mkdir_p(dir)
+  if not ok then return nil, err end
+  local f, ferr = io.open(path, "ab")
+  if not f then return nil, ferr end
+  f:write(line, "\n")
+  f:close()
+  return true
+end
+
+function M.shell_quote(s)
+  return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
+end
+
+function M.format_duration(ms)
+  if ms < 1000 then return string.format("%dms", ms) end
+  return string.format("%.1fs", ms / 1000)
+end
+
+function M.elapsed_seconds()
+  return os.time() - start_wall
+end
+
+return M

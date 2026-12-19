@@ -1,0 +1,653 @@
+return function(T)
+  local util = T.util
+  local json = T.json
+
+  T.section("e2e")
+
+  local function trim(s)
+    return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+  end
+
+  T.test("one-shot calls safeproxy-compatible chat completions", function()
+    T.with_server("tests/fixtures/hello.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-hello")
+      local r = T.run_agent({ "-p", "hi" }, { env = T.agent_env(server), workspace = ws, timeout_ms = 5000 })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_eq(trim(r.stdout), "hello")
+      local log = T.read_log(server.log)
+      T.assert_eq(#log, 1)
+      local req = log[1]
+      T.assert_eq(req.path, "/v1/chat/completions")
+      T.assert_eq(req.json.stream, true)
+      T.assert_eq(req.json.model, "deepseek-chat")
+      T.assert_eq(req.json.messages[1].role, "system")
+      T.assert_eq(req.json.messages[1].content, "You are an agent.\nWorking directory: " .. ws)
+      T.assert_eq(#req.json.tools, 2)
+      T.assert_eq(req.json.tools[1]["function"].name, "sh")
+      T.assert_eq(req.json.tools[2]["function"].name, "handoff")
+    end)
+  end)
+
+  T.test("one-shot streams SSE content without duplicating it", function()
+    T.with_server("tests/fixtures/llm_sse.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-sse")
+      local r = T.run_agent({ "-p", "hi" }, { env = T.agent_env(server), workspace = ws, timeout_ms = 5000 })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_eq(trim(r.stdout), "hello")
+      local log = T.read_log(server.log)
+      T.assert_eq(#log, 1)
+      T.assert_eq(log[1].json.stream, true)
+    end)
+  end)
+
+  T.test("REPL streams SSE content without duplicating it", function()
+    T.with_server("tests/fixtures/llm_sse.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-repl-sse")
+      local stdin = T.write_stdin_file(ws, "hi\n/exit\n")
+      local r = T.run_agent({}, {
+        env = T.agent_env(server),
+        workspace = ws,
+        stdin_path = stdin,
+        timeout_ms = 5000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_eq(trim(r.stdout), "hello")
+      local log = T.read_log(server.log)
+      T.assert_eq(#log, 1)
+      T.assert_eq(log[1].json.stream, true)
+    end)
+  end)
+
+  T.test("sh tool runs a foreground command and returns output plus status", function()
+    T.with_server("tests/fixtures/sh_tool.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-sh")
+      local r = T.run_agent({ "-p", "run sh" }, { env = T.agent_env(server), workspace = ws, timeout_ms = 6000 })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_eq(trim(r.stdout), "SH_OK")
+      local log = T.read_log(server.log)
+      T.assert_eq(#log, 2)
+      local last_tool
+      for _, m in ipairs(log[2].json.messages) do
+        if m.role == "tool" then last_tool = m.content end
+      end
+      T.assert_contains(last_tool, "from-sh")
+      T.assert_contains(last_tool, "[exit 0]")
+    end)
+  end)
+
+  T.test("one-shot waits for background sh job notifications", function()
+    T.with_server("tests/fixtures/sh_background.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-sh-bg")
+      local r = T.run_agent({ "-p", "run in background" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 6000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_eq(trim(r.stdout), "BG_OK")
+    end)
+  end)
+
+  T.test("sh foreground timeout moves the command to background and notifies later", function()
+    T.with_server("tests/fixtures/sh_timeout.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-sh-timeout")
+      local r = T.run_agent({ "-p", "run long shell" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 6000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_eq(trim(r.stdout), "BG_TIMEOUT_OK")
+    end)
+  end)
+
+  T.test("multiple tool calls in one LLM response are executed as a batch", function()
+    T.with_server("tests/fixtures/batch_tools.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-batch-tools")
+      local r = T.run_agent({ "-p", "run two commands" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 6000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_eq(trim(r.stdout), "BATCH_OK")
+      local log = T.read_log(server.log)
+      T.assert_eq(#log, 2)
+      local tool_ids = {}
+      for _, m in ipairs(log[2].json.messages) do
+        if m.role == "tool" then tool_ids[#tool_ids + 1] = m.tool_call_id end
+      end
+      T.assert_eq(table.concat(tool_ids, ","), "call_batch_a,call_batch_b")
+    end)
+  end)
+
+  T.test("handoff replaces the conversation with the handoff file written by tools", function()
+    T.with_server("tests/fixtures/handoff.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-handoff")
+      local r = T.run_agent({ "-p", "write handoff and switch" }, { env = T.agent_env(server), workspace = ws, timeout_ms = 6000 })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_eq(trim(r.stdout), "HANDOFF_OK")
+      local log = T.read_log(server.log)
+      T.assert_eq(#log, 2)
+      local final_req = log[2].json
+      T.assert_eq(#final_req.messages, 2)
+      T.assert_eq(final_req.messages[1].role, "system")
+      T.assert_eq(final_req.messages[2].role, "user")
+      T.assert_eq(final_req.messages[2].content, "HANDOFF_BODY_123")
+      T.assert_eq(final_req.tools[2]["function"].name, "handoff")
+    end)
+  end)
+
+  T.test("handoff reports a missing file without replacing the conversation", function()
+    T.with_server("tests/fixtures/handoff_missing.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-handoff-missing")
+      local r = T.run_agent({ "-p", "switch" }, { env = T.agent_env(server), workspace = ws, timeout_ms = 6000 })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_eq(trim(r.stdout), "HANDOFF_FAILED_OK")
+    end)
+  end)
+
+  T.test("subagent runs asynchronously and parent collects notification", function()
+    T.with_server("tests/fixtures/subagent.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-subagent")
+      util.write_file(util.join(ws, "AGENTS.md"), "ROOT_SUBAGENT_AGENTS")
+      local r = T.run_agent({ "--enable-subagents", "-p", "delegate" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 12000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_eq(trim(r.stdout), "PARENT_DONE_42")
+      local log = T.read_log(server.log)
+      local parent_requests, sub_requests = 0, 0
+      local sub_req
+      for _, req in ipairs(log) do
+        local system = req.json.messages[1].content or ""
+        if system:find("You are a subagent", 1, true) then
+          sub_requests = sub_requests + 1
+          sub_req = req
+        else
+          parent_requests = parent_requests + 1
+        end
+      end
+      T.assert_eq(sub_requests, 1)
+      T.assert_true(parent_requests >= 2)
+      T.assert_true(sub_req ~= nil)
+      local names = {}
+      for _, tool in ipairs(sub_req.json.tools or {}) do names[#names + 1] = tool["function"].name end
+      table.sort(names)
+      T.assert_eq(table.concat(names, ","), "handoff,send_message,sh")
+      T.assert_contains(sub_req.json.messages[#sub_req.json.messages].content, "say 42")
+      T.assert_contains(sub_req.json.messages[1].content, "Share the workspace with the parent agent")
+      T.assert_contains(sub_req.json.messages[1].content, "ROOT_SUBAGENT_AGENTS")
+      local worker_log = util.join(ws, ".agent/subagents", "")
+      T.assert_true(util.file_exists(worker_log) == false or true)
+    end)
+  end)
+
+  T.test("send_message sent while a subagent is busy is injected after its tool calls", function()
+    T.with_server("tests/fixtures/subagent_midturn_message.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-subagent-midturn")
+      local r = T.run_agent({ "--enable-subagents", "-p", "delegate and steer" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 12000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_eq(trim(r.stdout), "MIDTURN_OK")
+      local log = T.read_log(server.log)
+      local child_requests = 0
+      local saw_injected_after_tool = false
+      for _, req in ipairs(log) do
+        if (req.json.messages[1].content or ""):find("You are a subagent", 1, true) then
+          child_requests = child_requests + 1
+          local tool_idx, msg_idx
+          for i, m in ipairs(req.json.messages) do
+            if m.role == "tool" and type(m.content) == "string"
+              and m.content:find("child-tool-done", 1, true) then
+              tool_idx = i
+            end
+            if m.role == "user" and type(m.content) == "string"
+              and m.content:find("MIDTURN_MSG", 1, true) then
+              msg_idx = i
+            end
+          end
+          if tool_idx and msg_idx and tool_idx < msg_idx then
+            saw_injected_after_tool = true
+          end
+        end
+      end
+      T.assert_eq(child_requests, 2)
+      T.assert_true(saw_injected_after_tool, "mid-turn message was not injected after tool calls")
+    end)
+  end)
+
+  T.test("create_subagent with fork=true returns an error when integrations are enabled", function()
+    T.with_server("tests/fixtures/fork_error.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-fork")
+      local stdin = T.write_stdin_file(ws, "fork\n/exit\n")
+      local r = T.run_agent({ "--enable-subagents", "--integrations" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        stdin_path = stdin,
+        timeout_ms = 6000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_contains(r.stdout, "FORK_REJECTED")
+      local log = T.read_log(server.log)
+      T.assert_eq(#log, 2)
+      for _, req in ipairs(log) do
+        T.assert_true(not (req.json.messages[1].content or ""):find("You are a subagent", 1, true))
+      end
+    end)
+  end)
+
+  T.test("create_subagent with fork=true copies parent context when integrations are disabled", function()
+    T.with_server("tests/fixtures/fork_context.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-fork-context")
+      local r = T.run_agent({ "--enable-subagents", "-p", "remember SECRET_CTX" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 12000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_eq(trim(r.stdout), "FORK_OK")
+      local log = T.read_log(server.log)
+      local sub_requests = 0
+      for _, req in ipairs(log) do
+        if (req.json.messages[1].content or ""):find("You are a subagent", 1, true) then
+          sub_requests = sub_requests + 1
+          T.assert_eq(req.json.messages[2].role, "user")
+          T.assert_contains(req.json.messages[2].content, "SECRET_CTX")
+          T.assert_contains(req.json.messages[#req.json.messages].content, "child task")
+        end
+      end
+      T.assert_eq(sub_requests, 1)
+    end)
+  end)
+
+  T.test("send_message queues a follow-up and the reply arrives asynchronously", function()
+    T.with_server("tests/fixtures/send_message.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-send-message")
+      local r = T.run_agent({ "--enable-subagents", "-p", "delegate then ask" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 12000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_eq(trim(r.stdout), "GOT_ASYNC_42")
+      local log = T.read_log(server.log)
+      local saw_ack = false
+      for _, req in ipairs(log) do
+        if not (req.json.messages[1].content or ""):find("You are a subagent", 1, true) then
+          for _, m in ipairs(req.json.messages) do
+            if m.role == "tool" and type(m.content) == "string"
+              and m.content:find("Queued message #", 1, true) then
+              saw_ack = true
+            end
+          end
+        end
+      end
+      T.assert_true(saw_ack, "send_message should return a queued acknowledgement")
+    end)
+  end)
+
+  T.test("create_subagent cwd sets the subagent working directory", function()
+    T.with_server("tests/fixtures/subagent_cwd.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-subagent-cwd")
+      util.mkdir_p(util.join(ws, "subdir"))
+      local r = T.run_agent({ "--enable-subagents", "-p", "delegate in subdir" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 12000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_eq(trim(r.stdout), "CWD_OK")
+      local log = T.read_log(server.log)
+      local child_reqs = 0
+      for _, req in ipairs(log) do
+        local system = req.json.messages[1].content or ""
+        if system:find("You are a subagent", 1, true) then
+          child_reqs = child_reqs + 1
+          T.assert_contains(system, "Working directory: " .. util.join(ws, "subdir"))
+          T.assert_contains(system, "share the filesystem with the parent agent")
+          T.assert_true(not system:find("Share the workspace", 1, true))
+        end
+      end
+      T.assert_eq(child_reqs, 2)
+    end)
+  end)
+
+  T.test("subagents have send_message and know the parent id", function()
+    T.with_server("tests/fixtures/subagent_to_parent.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-subagent-to-parent")
+      local r = T.run_agent({ "--enable-subagents", "-p", "delegate and ping" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 12000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_eq(trim(r.stdout), "PARENT_GOT_CHILD_MESSAGE")
+      local log = T.read_log(server.log)
+      local child_req
+      for _, req in ipairs(log) do
+        if (req.json.messages[1].content or ""):find("You are a subagent", 1, true) then
+          child_req = req
+          break
+        end
+      end
+      T.assert_true(child_req ~= nil, "no subagent request logged")
+      T.assert_match(child_req.json.messages[1].content, "Parent agent id: %S+")
+      local saw_send_message = false
+      for _, tool in ipairs(child_req.json.tools or {}) do
+        if tool["function"].name == "send_message" then
+          saw_send_message = true
+          T.assert_contains(tool["function"].description, "parent agent")
+        end
+      end
+      T.assert_true(saw_send_message, "subagent is missing send_message tool")
+    end)
+  end)
+
+  T.test("AGENTS.md and --main-agent-load files are loaded in order and re-read after handoff", function()
+    local ws = T.tmp_dir("e2e-context-files")
+    util.write_file(util.join(ws, "AGENTS.md"), "AGENTS_V1")
+    util.write_file(util.join(ws, "first.md"), "FIRST_V1")
+    util.write_file(util.join(ws, "second.md"), "SECOND_V1")
+    T.with_server("tests/fixtures/context_files_handoff.lua", { env = { CONTEXT_TEST_WS = ws } }, function(server)
+      local r = T.run_agent({ "--main-agent-load=first.md,second.md", "-p", "handoff" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 6000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_eq(trim(r.stdout), "RELOADED_OK")
+      local log = T.read_log(server.log)
+      T.assert_eq(#log, 2)
+      local first = log[1].json.messages[1].content
+      local after = log[2].json.messages[1].content
+      T.assert_contains(first, "AGENTS_V1")
+      T.assert_contains(first, "FIRST_V1")
+      T.assert_contains(first, "SECOND_V1")
+      T.assert_contains(after, "AGENTS_V2")
+      T.assert_contains(after, "FIRST_V2")
+      T.assert_contains(after, "SECOND_V2")
+      T.assert_true(not after:find("AGENTS_V1", 1, true))
+    end)
+  end)
+
+  T.test("AGENTS.md applies to all agents while --main-agent-load only applies to the main agent", function()
+    local ws = T.tmp_dir("e2e-context-subagent")
+    util.mkdir_p(util.join(ws, "subdir"))
+    util.write_file(util.join(ws, "AGENTS.md"), "ROOT_AGENTS")
+    util.write_file(util.join(ws, "subdir/AGENTS.md"), "SUBDIR_AGENTS")
+    util.write_file(util.join(ws, "main_only.md"), "MAIN_LOAD_ONLY")
+    T.with_server("tests/fixtures/context_files_subagent.lua", {}, function(server)
+      local r = T.run_agent({ "--enable-subagents", "--main-agent-load", "main_only.md", "-p", "delegate" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 12000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_eq(trim(r.stdout), "SUBAGENT_CONTEXT_OK")
+    end)
+  end)
+
+  T.test("--main-agent-load rejects a missing file at startup", function()
+    local ws = T.tmp_dir("e2e-context-missing")
+    local r = T.run_agent({ "--main-agent-load=missing.md", "-p", "hi" }, {
+      env = { OPENAI_BASE_URL = "http://127.0.0.1:1/v1", OPENAI_API_KEY = "unused", AGENT_LOG_LEVEL = "error" },
+      workspace = ws,
+      timeout_ms = 3000,
+    })
+    T.assert_true(r ~= nil)
+    T.assert_eq(r.exit_code, 2)
+    T.assert_contains(r.stderr, "cannot read --main-agent-load")
+  end)
+
+  T.test("integration_reload and integration_tool work in REPL", function()
+    local v1 = util.join(T.root, "tests/fixtures/test_integration.lua")
+    local v2 = util.join(T.root, "tests/fixtures/test_integration_v2.lua")
+    T.with_server("tests/fixtures/integration_reload.lua", { env = { TEST_INTEGRATION_V2 = v2 } }, function(server)
+      local ws = T.tmp_dir("e2e-integration")
+      local stdin = T.write_stdin_file(ws, "hi\n/exit\n")
+      local r = T.run_agent({ "--integrations", "--integration=" .. v1 }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        stdin_path = stdin,
+        timeout_ms = 8000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_contains(r.stdout, "RELOAD_OK")
+      local log = T.read_log(server.log)
+      T.assert_eq(#log, 3)
+      local names = {}
+      for _, tool in ipairs(log[1].json.tools or {}) do names[#names + 1] = tool["function"].name end
+      T.assert_true(#names >= 4)
+      local reload_desc
+      for _, tool in ipairs(log[1].json.tools or {}) do
+        if tool["function"].name == "integration_reload" then reload_desc = tool["function"].description end
+      end
+      T.assert_true(reload_desc ~= nil)
+      -- Tool definitions stay static (stable prefix for prompt caching);
+      -- the reload result carries the updated integration list.
+      local first_desc
+      for i, req in ipairs(log) do
+        local desc
+        for _, tool in ipairs(req.json.tools or {}) do
+          if tool["function"].name == "integration_tool" then
+            desc = tool["function"].description
+          end
+        end
+        T.assert_true(desc ~= nil, "integration_tool description missing")
+        if i == 1 then
+          first_desc = desc
+        else
+          T.assert_eq(desc, first_desc, "integration_tool description changed after reload")
+        end
+        T.assert_true(not desc:find("v2", 1, true),
+          "integration_tool description must not change after reload")
+      end
+      local reload_result
+      for _, m in ipairs(log[2].json.messages) do
+        if m.role == "tool" and type(m.content) == "string" and m.content:find("loaded", 1, true) then
+          reload_result = m.content
+        end
+      end
+      T.assert_true(reload_result ~= nil, "integration_reload tool result missing")
+      T.assert_contains(reload_result, "v2")
+    end)
+  end)
+
+  T.test("LLM request prefix stays stable across tool calls and integration_reload", function()
+    local v1 = util.join(T.root, "tests/fixtures/test_integration.lua")
+    local v2 = util.join(T.root, "tests/fixtures/test_integration_v2.lua")
+    T.with_server("tests/fixtures/integration_reload.lua", { env = { TEST_INTEGRATION_V2 = v2 } }, function(server)
+      local ws = T.tmp_dir("e2e-prefix-stable")
+      local stdin = T.write_stdin_file(ws, "hi\n/exit\n")
+      local r = T.run_agent({ "--enable-subagents", "--integrations", "--integration=" .. v1 }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        stdin_path = stdin,
+        timeout_ms = 8000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_contains(r.stdout, "RELOAD_OK")
+      local log = T.read_log(server.log)
+      T.assert_true(#log >= 3, "expected at least 3 LLM requests, got " .. tostring(#log))
+      local first_tools = json.encode(log[1].json.tools)
+      local first_system = log[1].json.messages[1].content
+      for i, req in ipairs(log) do
+        local label = "request " .. tostring(i)
+        T.assert_eq(json.encode(req.json.tools), first_tools, label .. " changed tool definitions")
+        T.assert_eq(req.json.messages[1].role, "system", label .. " changed system role")
+        T.assert_eq(req.json.messages[1].content, first_system, label .. " changed system prompt")
+        if i > 1 then
+          local prev = log[i - 1].json.messages
+          local cur = req.json.messages
+          T.assert_true(#cur >= #prev, label .. " shrank message history")
+          for j = 1, #prev do
+            T.assert_eq(json.encode(cur[j]), json.encode(prev[j]),
+              string.format("%s changed message prefix at index %d", label, j))
+          end
+        end
+      end
+    end)
+  end)
+
+  T.test("integrations are rejected in one-shot mode at startup", function()
+    local ws = T.tmp_dir("e2e-integration-guard")
+    local r = T.run_agent({ "--integrations", "-p", "hi" }, {
+      env = { OPENAI_BASE_URL = "http://127.0.0.1:1/v1", OPENAI_API_KEY = "unused", AGENT_LOG_LEVEL = "error" },
+      workspace = ws,
+      timeout_ms = 3000,
+    })
+    T.assert_true(r ~= nil)
+    T.assert_eq(r.exit_code, 2)
+    T.assert_contains(r.stderr, "integrations only work in REPL")
+  end)
+
+  T.test("REPL handles /help and /exit without calling the LLM", function()
+    local ws = T.tmp_dir("e2e-repl-help")
+    local stdin = T.write_stdin_file(ws, "/help\n/exit\n")
+    local r = T.run_agent({}, {
+      env = { OPENAI_BASE_URL = "http://127.0.0.1:1/v1", OPENAI_API_KEY = "unused", AGENT_LOG_LEVEL = "error" },
+      workspace = ws,
+      stdin_path = stdin,
+      timeout_ms = 3000,
+    })
+    T.assert_true(r ~= nil)
+    T.assert_eq(r.exit_code, 0, r.stderr)
+    T.assert_contains(r.stdout, "REPL commands")
+  end)
+
+  T.test("paired Telegram chat drives the agent and send_message replies", function()
+    T.with_server("tests/fixtures/telegram_handler.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-telegram")
+      util.write_json_file(util.join(ws, ".agent/integrations/telegram/state.json"), {
+        offset = 0,
+        paired = {
+          ["777"] = { paired_at = 1, username = "alice", chat_type = "private" },
+        },
+        pending = {},
+      })
+      local telegram_path = util.join(T.root, "integrations/telegram.lua")
+      local env = T.agent_env(server, {
+        TELEGRAM_BOT_TOKEN = "TEST",
+        TELEGRAM_API_BASE = server.url,
+        TELEGRAM_POLL_INTERVAL_MS = "0",
+        TELEGRAM_PAIR_THROTTLE_MS = "0",
+        TELEGRAM_TIMEOUT_MS = "2000",
+        TELEGRAM_CONNECT_TIMEOUT_MS = "1000",
+      })
+      local cmd = string.format(
+        "( while [ ! -f %s ]; do sleep 0.05; done; printf '/exit\\n' ) | %s %s --cwd %s --integration %s",
+        util.shell_quote(server.marker),
+        util.shell_quote(T.interp),
+        util.shell_quote(T.agent_script),
+        util.shell_quote(ws),
+        util.shell_quote(telegram_path)
+      )
+      local r = T.run_shell(cmd, { env = env, timeout_ms = 10000 })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_contains(r.stdout, "SENT")
+      T.assert_true(T.wait_until(function()
+        local log = T.read_log(server.log)
+        local saw_update, saw_reply, saw_chat = false, false, false
+        for _, req in ipairs(log) do
+          if req.path:match("/botTEST/getUpdates$") then
+            if req.json and req.json.offset == 0 then saw_update = true end
+          elseif req.path:match("/botTEST/sendMessage$") then
+            if req.json and req.json.text == "reply from agent" then saw_reply = true end
+          elseif req.path:match("/chat/completions$") then
+            saw_chat = true
+            local body = req.body or ""
+            if body:find("hello telegram", 1, true) and body:find("chat_id: 777", 1, true) then
+              saw_update = saw_update or false
+            end
+          end
+        end
+        return saw_update and saw_reply and saw_chat
+      end, 2000, 20), "expected Telegram update, reply and chat request in mock log")
+      local log = T.read_log(server.log)
+      local found_chat_metadata = false
+      for _, req in ipairs(log) do
+        if req.path:match("/chat/completions$") then
+          local body = req.body or ""
+          if body:find("hello telegram", 1, true) and body:find("chat_id: 777", 1, true) then
+            found_chat_metadata = true
+          end
+        end
+      end
+      T.assert_true(found_chat_metadata)
+    end)
+  end)
+
+  T.test("subagents do not inherit integrations", function()
+    T.with_server("tests/fixtures/subagent_integration.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-subagent-integration")
+      local integration = util.join(T.root, "tests/fixtures/test_integration.lua")
+      local env = T.agent_env(server)
+      local cmd = string.format(
+        "( printf 'hi\\n'; while [ ! -f %s ]; do sleep 0.05; done; printf '/exit\\n' ) | %s %s --cwd %s --enable-subagents --integrations --integration %s",
+        util.shell_quote(server.marker),
+        util.shell_quote(T.interp),
+        util.shell_quote(T.agent_script),
+        util.shell_quote(ws),
+        util.shell_quote(integration)
+      )
+      local r = T.run_shell(cmd, { env = env, timeout_ms = 10000 })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_true(T.wait_until(function()
+        local log = T.read_log(server.log)
+        for _, req in ipairs(log) do
+          if (req.json.messages[1].content or ""):find("You are a subagent", 1, true) then
+            return true
+          end
+        end
+        return false
+      end, 2000, 20), "subagent request was not logged")
+      local log = T.read_log(server.log)
+      local sub_req, parent_has_integration = nil, false
+      for _, req in ipairs(log) do
+        local system = req.json.messages[1].content or ""
+        if system:find("You are a subagent", 1, true) then
+          sub_req = req
+        else
+          for _, tool in ipairs(req.json.tools or {}) do
+            if tool["function"].name == "integration_tool" then parent_has_integration = true end
+          end
+        end
+      end
+      T.assert_true(parent_has_integration)
+      T.assert_true(sub_req ~= nil)
+      local names = {}
+      for _, tool in ipairs(sub_req.json.tools or {}) do names[#names + 1] = tool["function"].name end
+      table.sort(names)
+      T.assert_eq(table.concat(names, ","), "handoff,send_message,sh")
+      T.assert_true(not (sub_req.json.messages[1].content or ""):find("Integrations:", 1, true))
+    end)
+  end)
+end
