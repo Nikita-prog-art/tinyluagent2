@@ -225,7 +225,13 @@ else
 end
 util.set_state_dir(state_dir)
 local saved_session
-if opts.resume ~= false then
+if opts.resume == false then
+  local ok, archived = session.archive_existing()
+  if not ok then
+    die("cannot archive previous session: " .. tostring(archived))
+  end
+  if archived then util.info("archived previous session to %s", archived) end
+else
   local data, serr = session.load()
   if data then
     saved_session = data
@@ -338,6 +344,13 @@ local agent = Agent.new({
   main_load_files = main_load_files,
   messages = saved_session and saved_session.messages or nil,
 })
+local function archive_current_session()
+  local archived, aerr = session.archive(agent)
+  if not archived then return nil, aerr end
+  util.info("archived previous session to %s", archived)
+  return archived
+end
+agent.on_before_handoff = archive_current_session
 if saved_session then
   agent.handoff_notified = saved_session.handoff_notified == true
   util.info("resumed session %s (%d messages)", tostring(agent.session_id), #agent.messages)
@@ -504,6 +517,11 @@ local function help_text()
 end
 
 local function reset_agent_messages()
+  local archived, aerr = archive_current_session()
+  if not archived then
+    write_out("Reset failed: " .. tostring(aerr))
+    return
+  end
   local system = agent.messages[1] and agent.messages[1].role == "system"
     and agent.messages[1]
     or { role = "system", content = system_prompt }

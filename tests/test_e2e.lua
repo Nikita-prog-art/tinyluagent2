@@ -104,6 +104,70 @@ return function(T)
       local log = T.read_log(server.log)
       T.assert_eq(#log, 2)
       T.assert_eq(#log[2].json.messages, 2)
+      local archives = util.list_dir(util.join(ws, ".agent/archives")) or {}
+      T.assert_eq(#archives, 1)
+      T.assert_true(archives[1]:match("%.tar%.xz$") ~= nil)
+      local res = T.proc.run({
+        "tar", "-xJf", util.join(ws, ".agent/archives/" .. archives[1]), "-O", "session.json",
+      }, { timeout_ms = 5000 })
+      T.assert_true(res ~= nil and res.ok, res and res.stderr)
+      T.assert_contains(res.stdout, "first")
+      T.assert_contains(res.stdout, "FIRST_OK")
+      local current = util.read_file(util.join(ws, ".agent/session.json")) or ""
+      T.assert_true(not current:find("first", 1, true))
+      T.assert_contains(current, "third")
+    end)
+  end)
+
+  T.test("/reset archives the previous session before clearing it", function()
+    T.with_server("tests/fixtures/resume.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-reset-archive")
+      local r1 = T.run_agent({ "-p", "first" }, { env = T.agent_env(server), workspace = ws, timeout_ms = 5000 })
+      T.assert_true(r1 ~= nil)
+      T.assert_eq(r1.exit_code, 0, r1.stderr)
+      T.assert_eq(trim(r1.stdout), "FIRST_OK")
+      local stdin = T.write_stdin_file(ws, "/reset\n/exit\n")
+      local r2 = T.run_agent({}, { env = T.agent_env(server), workspace = ws, stdin_path = stdin, timeout_ms = 5000 })
+      T.assert_true(r2 ~= nil)
+      T.assert_eq(r2.exit_code, 0, r2.stderr)
+      T.assert_eq(trim(r2.stdout), "Conversation reset.")
+      local archives = util.list_dir(util.join(ws, ".agent/archives")) or {}
+      T.assert_eq(#archives, 1)
+      local res = T.proc.run({
+        "tar", "-xJf", util.join(ws, ".agent/archives/" .. archives[1]), "-O", "session.json",
+      }, { timeout_ms = 5000 })
+      T.assert_true(res ~= nil and res.ok, res and res.stderr)
+      T.assert_contains(res.stdout, "first")
+      T.assert_contains(res.stdout, "FIRST_OK")
+      local current = util.read_file(util.join(ws, ".agent/session.json")) or ""
+      T.assert_true(not current:find("first", 1, true))
+    end)
+  end)
+
+  T.test("/handoff archives the previous session before replacing it", function()
+    T.with_server("tests/fixtures/resume.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-repl-handoff-archive")
+      local r1 = T.run_agent({ "-p", "first" }, { env = T.agent_env(server), workspace = ws, timeout_ms = 5000 })
+      T.assert_true(r1 ~= nil)
+      T.assert_eq(r1.exit_code, 0, r1.stderr)
+      T.assert_eq(trim(r1.stdout), "FIRST_OK")
+      assert(util.write_file(util.join(ws, "handoff.md"), "NEW_HANDOFF_BODY"))
+      local stdin = T.write_stdin_file(ws, "/handoff handoff.md\n/exit\n")
+      local r2 = T.run_agent({}, { env = T.agent_env(server), workspace = ws, stdin_path = stdin, timeout_ms = 5000 })
+      T.assert_true(r2 ~= nil)
+      T.assert_eq(r2.exit_code, 0, r2.stderr)
+      T.assert_eq(trim(r2.stdout), "Handoff loaded.")
+      local archives = util.list_dir(util.join(ws, ".agent/archives")) or {}
+      T.assert_eq(#archives, 1)
+      local res = T.proc.run({
+        "tar", "-xJf", util.join(ws, ".agent/archives/" .. archives[1]), "-O", "session.json",
+      }, { timeout_ms = 5000 })
+      T.assert_true(res ~= nil and res.ok, res and res.stderr)
+      T.assert_contains(res.stdout, "first")
+      T.assert_contains(res.stdout, "FIRST_OK")
+      local current = util.read_file(util.join(ws, ".agent/session.json")) or ""
+      T.assert_true(not current:find("first", 1, true))
+      T.assert_contains(current, "NEW_HANDOFF_BODY")
     end)
   end)
 
@@ -208,6 +272,16 @@ return function(T)
       T.assert_eq(final_req.messages[2].role, "user")
       T.assert_eq(final_req.messages[2].content, "HANDOFF_BODY_123")
       T.assert_eq(final_req.tools[2]["function"].name, "handoff")
+      local archives = util.list_dir(util.join(ws, ".agent/archives")) or {}
+      T.assert_eq(#archives, 1)
+      local res = T.proc.run({
+        "tar", "-xJf", util.join(ws, ".agent/archives/" .. archives[1]), "-O", "session.json",
+      }, { timeout_ms = 5000 })
+      T.assert_true(res ~= nil and res.ok, res and res.stderr)
+      T.assert_contains(res.stdout, "write handoff and switch")
+      T.assert_contains(res.stdout, "HANDOFF_BODY_123")
+      local current = util.read_file(util.join(ws, ".agent/session.json")) or ""
+      T.assert_true(not current:find("write handoff and switch", 1, true))
     end)
   end)
 

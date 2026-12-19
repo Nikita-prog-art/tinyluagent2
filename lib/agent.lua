@@ -310,6 +310,12 @@ function Agent:handoff(file_path)
   if data == "" then
     return nil, "handoff file is empty: " .. tostring(file_path)
   end
+  if self.on_before_handoff then
+    local ok, aerr = self.on_before_handoff(file_path)
+    if not ok then
+      return nil, "cannot archive previous session before handoff: " .. tostring(aerr)
+    end
+  end
   local system = self.messages[1] and self.messages[1].role == "system"
     and self.messages[1]
     or { role = "system", content = "" }

@@ -15,7 +15,7 @@ lib/
   subagent.lua            асинхронные сабагенты через файловый mailbox
   integrations.lua        загрузка/перезагрузка Lua-интеграций
   context.lua             загрузка AGENTS.md и --main-agent-load в системный промпт
-  session.lua             сохранение и загрузка сессии main-агента
+  session.lua             сохранение, загрузка и архивация сессий main-агента
   prompts.lua             системные промпты
   util.lua                логи, файлы, state, время
 integrations/telegram.lua Telegram-интеграция с pairing
@@ -28,6 +28,7 @@ examples/agent-compose.yaml
 
 - LuaJIT 2.1 (в Alpine: `apk add --no-cache luajit`)
 - `/bin/sh` (busybox в Alpine) для тула `sh`
+- `tar` (busybox) и `xz` для архивации старых сессий (`apk add --no-cache xz` в Alpine)
 - `libssl.so.3` + `libcrypto.so.3` и CA-сертификаты для HTTPS. В `alpine:3.20` они уже есть в базовом образе; в Dockerfile ничего дополнительно для TLS ставить не нужно.
 - Для запуска LLM: работающий safeproxy и его base URL.
 
@@ -75,7 +76,7 @@ luajit agent.lua
 | `--log-file FILE` | писать логи в файл |
 | `--system-prompt TEXT` / `--system-file FILE` | дополнительные инструкции к системному промпту |
 | `--main-agent-load LIST` | файлы через запятую, читаются только главным агентом в этом порядке; после handoff перечитываются |
-| `--resume` / `--no-resume` | возобновить сохранённую сессию (по умолчанию, если файл есть) или начать с чистого листа |
+| `--resume` / `--no-resume` | возобновить сохранённую сессию (по умолчанию, если файл есть) или начать с чистого листа; старая сессия при `--no-resume` архивируется |
 
 ## LLM: SSE и ретраи
 
@@ -121,6 +122,7 @@ luajit agent.lua
 - После этого контекстные файлы (`AGENTS.md`, `--main-agent-load`) перечитываются с диска.
 - Если файл не найден, пуст или не читается, история не заменяется, а в переписку добавляется `[Handoff failed: ...]`.
 - В REPL есть также `/handoff FILE`.
+- Перед применением handoff старый `session.json` архивируется (см. «Перезапуск и reload»).
 - Когда в ответе LLM `usage.total_tokens` достигает 256000, агент добавляет в переписку user-уведомление `[Context usage reached ... It is time to start preparing for handoff.]` и продолжает ход. Повторно уведомление не добавляется, пока `total_tokens` не опустится ниже порога (например, после handoff) и снова не достигнет его. Для сабагентов действует так же.
 
 ## Сабагенты
@@ -240,7 +242,8 @@ luajit agent.lua --integration=integrations/telegram.lua
 
 ```
 .agent/
-  session.json                 история и session_id main-агента для возобновления
+  session.json                 текущая история и session_id main-агента
+  archives/                    старые сессии: session-<session_id>-<ms>.tar.xz (внутри session.json)
   tmp/                         временные файлы (shell-скрипты и т.п.)
   jobs/                        stdout/stderr фоновых sh-задач
   subagents/<id>/              mailbox (inbox/responses/notify), config, history.json, parent_state.json, worker.log
@@ -253,7 +256,8 @@ luajit agent.lua --integration=integrations/telegram.lua
 - `/reset` очищает историю текущего REPL, оставляя system prompt; это не перезапуск процесса.
 - Контекстные файлы (`AGENTS.md`, `--main-agent-load`) перечитываются после `handoff`; без handoff изменения на диске подхватываются только новым процессом.
 - Горячей перезагрузки `agent.lua`/`lib/*` нет: изменения кода подхватываются только новым процессом.
-- Сессия main-агента сохраняется в `.agent/session.json` после каждого успешного хода, а также после `/handoff` и `/reset`; при следующем запуске история и `session_id` восстанавливаются автоматически (`--no-resume` начинает новую сессию). Системный промпт при возобновлении пересобирается из текущих опций и контекстных файлов.
+- Сессия main-агента сохраняется в `.agent/session.json` после каждого успешного хода, а также после `/handoff` и `/reset`; при следующем запуске история и `session_id` восстанавливаются автоматически. Системный промпт при возобновлении пересобирается из текущих опций и контекстных файлов.
+- Перед заменой старой сессии (`handoff`, `/reset`, запуск с `--no-resume`) текущий `session.json` архивируется через `tar -cJf` в `.agent/archives/session-<session_id>-<ms>.tar.xz`; при `--no-resume` старый `session.json` после успешной архивации удаляется. Если архивация не удалась, handoff/reset/запуск с `--no-resume` завершаются ошибкой, а старая история не заменяется.
 - Telegram pairing/offset лежат в `.agent/integrations/telegram/state.json` и сохраняются. История сабагентов остаётся в `.agent/subagents/<id>/history.json`; при возобновлении main-сессии сабагенты того же `parent_id` подхватываются из `.agent/subagents/`, так что `send_message` по старому id снова работает, а недоставленные ответы/сообщения приходят уведомлениями (доставленное фиксируется в `parent_state.json`, чтобы не дублироваться). Незавершённые inbox-сообщения перезапускают воркер; если main запущен с `--no-resume` (новый `parent_id`), старые сабагенты не подключаются. Активные воркеры старого процесса завершаются, когда исчезает родитель.
 - При штатном выходе фоновые `sh`-задачи убиваются, их stdout/stderr остаются в `.agent/jobs/`.
 
