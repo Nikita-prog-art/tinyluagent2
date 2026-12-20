@@ -497,8 +497,13 @@ function Manager:collect_notifications()
       end
       nseq = nseq + 1
     end
-    for seq = 1, sub.next_seq do
-      if sub.pending[seq] and not sub.notified[seq] and self:_response_exists(sub, seq) then
+    local pending_seqs = {}
+    for seq in pairs(sub.pending) do
+      if not sub.notified[seq] then pending_seqs[#pending_seqs + 1] = seq end
+    end
+    table.sort(pending_seqs)
+    for _, seq in ipairs(pending_seqs) do
+      if self:_response_exists(sub, seq) then
         local path = response_path(sub.dir, seq)
         local response, rerr = self:_read_response(sub, seq)
         local item
@@ -760,6 +765,11 @@ function Manager.worker_main(dir)
     saved_state = nil
   end
   local handoff_notified = type(saved_state) == "table" and saved_state.handoff_notified == true
+  local inbox_cursor = 0
+  if type(saved_state) == "table" then
+    local c = tonumber(saved_state.inbox_cursor)
+    if c and c >= 0 and c == math.floor(c) then inbox_cursor = c end
+  end
   local messages, history_corrupt, history_existed, history_err =
     load_worker_history(history_path)
   local system = { role = "system", content = prompts.subagent(workspace, config.parent_id, config.parent_workspace) }
@@ -795,7 +805,10 @@ function Manager.worker_main(dir)
   })
   local active_turn = nil
   local function save_worker_state()
-    local state = { handoff_notified = agent.handoff_notified == true }
+    local state = {
+      handoff_notified = agent.handoff_notified == true,
+      inbox_cursor = inbox_cursor,
+    }
     if active_turn then
       state.active_turn = { seqs = active_turn.seqs }
       if active_turn.pending_user then
@@ -834,24 +847,25 @@ function Manager.worker_main(dir)
   local function pump_inbox()
     local consumed_set = active_seq_set()
     local extras = {}
-    for _, name in ipairs(util.list_dir(util.join(dir, "inbox")) or {}) do
-      local n = tonumber(name:match("^(%d+)%.json$"))
-      if n and not consumed_set[n] and not util.file_exists(response_path(dir, n)) then
+    local n = inbox_cursor + 1
+    while util.file_exists(inbox_path(dir, n)) do
+      if not consumed_set[n] and not util.file_exists(response_path(dir, n)) then
         extras[#extras + 1] = n
       end
+      n = n + 1
     end
-    table.sort(extras)
-    for _, n in ipairs(extras) do
-      local p_in = inbox_path(dir, n)
-      if util.file_exists(p_in) and not consumed_set[n] then
+    for _, extra_seq in ipairs(extras) do
+      local p_in = inbox_path(dir, extra_seq)
+      if util.file_exists(p_in) and not consumed_set[extra_seq] then
         local extra, xerr = util.read_json_file(p_in)
         if type(extra) ~= "table" or type(extra.text) ~= "string" then
           util.warn("invalid subagent inbox %s: %s", p_in,
             tostring(xerr or "expected object with text"))
           break
         end
-        active_turn.seqs[#active_turn.seqs + 1] = n
-        consumed_set[n] = true
+        active_turn.seqs[#active_turn.seqs + 1] = extra_seq
+        consumed_set[extra_seq] = true
+        inbox_cursor = extra_seq
         append_turn_user_message(extra.text)
       end
     end
@@ -901,6 +915,9 @@ function Manager.worker_main(dir)
       end
     end
     active_turn = { seqs = seqs, pending_user = pending_user }
+    for _, n in ipairs(seqs) do
+      if n > inbox_cursor then inbox_cursor = n end
+    end
     if history_corrupt or not history_existed then
       util.warn("cannot recover active subagent turn: history is missing or corrupt (%s)",
         tostring(history_err or "missing history"))
@@ -954,15 +971,52 @@ function Manager.worker_main(dir)
   local poll_ms = tonumber(os.getenv("AGENT_SUBAGENT_POLL_MS") or "50") or 50
   local exit_code = 0
 
-  local function inbox_sequences()
-    local names = util.list_dir(util.join(dir, "inbox")) or {}
-    local seqs = {}
-    for _, name in ipairs(names) do
-      local n = tonumber(name:match("^(%d+)%.json$"))
-      if n then seqs[#seqs + 1] = n end
+  local inbox_cursor_fallback_done = false
+  local function next_pending_inbox()
+    local advanced = false
+    while true do
+      local n = inbox_cursor + 1
+      if not util.file_exists(inbox_path(dir, n)) then
+        -- One-time full scan for legacy state without a cursor or for a
+        -- mailbox whose numbering does not start at 1. Normal polling never
+        -- scans the whole directory.
+        if inbox_cursor == 0 and not inbox_cursor_fallback_done then
+          inbox_cursor_fallback_done = true
+          local names = util.list_dir(util.join(dir, "inbox")) or {}
+          local seqs = {}
+          for _, name in ipairs(names) do
+            local num = tonumber(name:match("^(%d+)%.json$"))
+            if num then seqs[#seqs + 1] = num end
+          end
+          table.sort(seqs)
+          local target, max_seq = nil, 0
+          for _, seq in ipairs(seqs) do
+            if seq > max_seq then max_seq = seq end
+            if not target and not util.file_exists(response_path(dir, seq)) then
+              target = seq
+            end
+          end
+          if target then
+            inbox_cursor = target - 1
+            advanced = true
+          else
+            inbox_cursor = max_seq
+            if max_seq > 0 then advanced = true end
+            if advanced then save_worker_state() end
+            return nil
+          end
+        else
+          if advanced then save_worker_state() end
+          return nil
+        end
+      elseif util.file_exists(response_path(dir, n)) then
+        inbox_cursor = n
+        advanced = true
+      else
+        if advanced then save_worker_state() end
+        return n
+      end
     end
-    table.sort(seqs)
-    return seqs
   end
 
   local function read_parent_pid()
@@ -977,51 +1031,48 @@ function Manager.worker_main(dir)
   while true do
     local processed = false
     local fatal = false
-    for _, seq in ipairs(inbox_sequences()) do
+    local seq = next_pending_inbox()
+    if seq then
       local in_path = inbox_path(dir, seq)
       local out_path = response_path(dir, seq)
-      if util.file_exists(in_path) and not util.file_exists(out_path) then
-        local msg, merr = util.read_json_file(in_path)
-        if type(msg) ~= "table" or type(msg.text) ~= "string" then
-          local reason = type(msg) ~= "table" and (merr or "expected object") or "missing text"
-          util.warn("invalid subagent inbox %s: %s", in_path, tostring(reason))
-          local rok, rerr = util.write_json_file(out_path, {
-            seq = seq,
-            ok = false,
-            error = "invalid subagent inbox message " .. in_path .. ": " .. tostring(reason),
-          })
-          if not rok then
-            util.warn("cannot write subagent response %d: %s", seq, tostring(rerr))
-            fatal = true
-          else
-            processed = true
-          end
+      local msg, merr = util.read_json_file(in_path)
+      if type(msg) ~= "table" or type(msg.text) ~= "string" then
+        local reason = type(msg) ~= "table" and (merr or "expected object") or "missing text"
+        util.warn("invalid subagent inbox %s: %s", in_path, tostring(reason))
+        local rok, rerr = util.write_json_file(out_path, {
+          seq = seq,
+          ok = false,
+          error = "invalid subagent inbox message " .. in_path .. ": " .. tostring(reason),
+        })
+        if not rok then
+          util.warn("cannot write subagent response %d: %s", seq, tostring(rerr))
+          fatal = true
         else
-          active_turn = { seqs = { seq } }
-          append_turn_user_message(msg.text)
-          local final, err = agent:run_until_final({
-            wait_subagents = false,
-            wait_jobs = true,
-            after_tool_calls = pump_inbox,
-          })
-          checkpoint_history()
+          inbox_cursor = seq
           save_worker_state()
-          if not write_turn_responses(final, err) then
-            fatal = true
-          end
           processed = true
-          if fatal then
-            exit_code = 1
-            break
-          end
         end
-        if fatal and exit_code == 0 then
-          exit_code = 1
-          break
+      else
+        active_turn = { seqs = { seq } }
+        inbox_cursor = seq
+        append_turn_user_message(msg.text)
+        local final, err = agent:run_until_final({
+          wait_subagents = false,
+          wait_jobs = true,
+          after_tool_calls = pump_inbox,
+        })
+        checkpoint_history()
+        save_worker_state()
+        if not write_turn_responses(final, err) then
+          fatal = true
         end
+        processed = true
       end
     end
-    if exit_code ~= 0 then break end
+    if fatal then
+      exit_code = 1
+      break
+    end
     if processed then
       last_activity = util.now_ms()
     else
@@ -1031,13 +1082,7 @@ function Manager.worker_main(dir)
       if parent_gone or idle_expired then
         local lock = util.lock_file(lock_path(dir), 5000)
         if lock then
-          local has_unanswered = false
-          for _, seq in ipairs(inbox_sequences()) do
-            if not util.file_exists(response_path(dir, seq)) then
-              has_unanswered = true
-              break
-            end
-          end
+          local has_unanswered = next_pending_inbox() ~= nil
           if has_unanswered then
             util.unlock_file(lock)
           else
