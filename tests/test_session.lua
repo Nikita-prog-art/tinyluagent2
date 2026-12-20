@@ -160,17 +160,22 @@ return function(T)
         role = "user",
         content = "[Image loaded: /tmp/x.png]",
         image_path = "/tmp/x.png",
+        image_id = "img_test",
       }
       write_session(value)
       local data, err = session.load()
       T.assert_true(data ~= nil, err)
       T.assert_eq(data.messages[#data.messages].image_path, "/tmp/x.png")
+      T.assert_eq(data.messages[#data.messages].image_id, "img_test")
 
       local bad_cases = {
         { "assistant image_path", { role = "assistant", content = "x", image_path = "/tmp/x.png" } },
         { "empty image_path", { role = "user", content = "x", image_path = "" } },
         { "non-string image_path", { role = "user", content = "x", image_path = 42 } },
         { "nul image_path", { role = "user", content = "x", image_path = "/tmp/a\0b.png" } },
+        { "assistant image_id", { role = "assistant", content = "x", image_id = "img_x" } },
+        { "empty image_id", { role = "user", content = "x", image_id = "" } },
+        { "non-string image_id", { role = "user", content = "x", image_id = 42 } },
       }
       for _, case in ipairs(bad_cases) do
         write_session({ version = 1, session_id = "main_x", messages = { case[2] } })

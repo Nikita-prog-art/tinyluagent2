@@ -691,6 +691,7 @@ local function reset_agent_messages()
     and agent.messages[1]
     or { role = "system", content = system_prompt }
   agent.messages = { system }
+  agent:clear_images()
   agent.handoff_pending = nil
   agent.handoff_notified = false
   persist_session()

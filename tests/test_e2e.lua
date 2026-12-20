@@ -61,11 +61,13 @@ return function(T)
     end)
   end)
 
-  T.test("read_image attaches images to requests without storing bytes in session", function()
+  T.test("read_image keeps images in RAM only and clears them on restart", function()
     T.with_server("tests/fixtures/read_image.lua", {}, function(server)
       local ws = T.tmp_dir("e2e-read-image")
       local original = "\137PNG\r\n\26\nfake-png-data"
+      local changed = "\137PNG\r\n\26\nCHANGED-on-disk"
       assert(util.write_file(util.join(ws, "pic.png"), original))
+      assert(util.write_file(util.join(ws, "changed.png"), changed))
       local r = T.run_agent({ "--read-images", "-p", "show image" }, {
         env = T.agent_env(server),
         workspace = ws,
@@ -78,33 +80,24 @@ return function(T)
       T.assert_contains(saved, "Image loaded:")
       T.assert_contains(saved, "pic.png")
       T.assert_contains(saved, "\"image_path\"")
+      T.assert_contains(saved, "\"image_id\"")
       T.assert_true(not saved:find("base64", 1, true), "session contains image data URL")
       T.assert_true(not saved:find("iVBORw0KGgo", 1, true), "session contains base64 image bytes")
-      local decoded = T.json.decode(saved)
-      local snapshot_path
-      for _, m in ipairs(decoded.messages or {}) do
-        if m.image_path then snapshot_path = m.image_path end
-      end
-      T.assert_true(snapshot_path ~= nil, "session has no image_path")
-      T.assert_eq(util.read_file(snapshot_path), original)
-      local log = T.read_log(server.log)
-      T.assert_true(#log >= 2)
-      local second = log[2].json
-      local saw_image = false
-      for _, m in ipairs(second.messages or {}) do
-        if type(m.content) == "table" then
-          for _, part in ipairs(m.content) do
-            if part.type == "image_url" and type(part.image_url) == "table"
-              and tostring(part.image_url.url):match("^data:image/png;base64,") then
-              saw_image = true
-            end
-          end
-        end
-      end
-      T.assert_true(saw_image, "second request did not include image_url")
-      T.assert_true(not (second.messages or {})[#second.messages].image_path, "internal field leaked")
+      T.assert_true(not util.is_dir(util.join(ws, ".agent/images")), "images must not be stored on disk")
 
-      assert(util.write_file(util.join(ws, "pic.png"), "\137PNG\r\n\26\nCHANGED-on-disk"))
+      local expected_url = "data:image/png;base64," .. util.base64_encode(original)
+      local changed_url = "data:image/png;base64," .. util.base64_encode(changed)
+      local log = T.read_log(server.log)
+      T.assert_true(#log >= 3)
+      local seen_original, seen_changed = 0, 0
+      for _, entry in ipairs(log) do
+        local encoded = T.json.encode(entry.json or {})
+        if encoded:find(expected_url, 1, true) then seen_original = seen_original + 1 end
+        if encoded:find(changed_url, 1, true) then seen_changed = seen_changed + 1 end
+      end
+      T.assert_true(seen_original >= 2, "image was not reused from RAM after file changed")
+      T.assert_eq(seen_changed, 0, "changed image leaked into the conversation")
+
       local r2 = T.run_agent({ "-p", "again" }, {
         env = T.agent_env(server),
         workspace = ws,
@@ -112,24 +105,26 @@ return function(T)
       })
       T.assert_true(r2 ~= nil)
       T.assert_eq(r2.exit_code, 0, r2.stderr)
-      T.assert_eq(trim(r2.stdout), "IMAGE_OK")
+      T.assert_eq(trim(r2.stdout), "RESUMED_NO_IMAGE")
       local log2 = T.read_log(server.log)
-      T.assert_true(#log2 >= 3)
-      local expected_url = "data:image/png;base64," .. util.base64_encode(original)
-      local saw_original_after_change = false
-      for _, m in ipairs(log2[#log2].json.messages or {}) do
+      local last_request = log2[#log2].json or {}
+      local saw_image_part = false
+      local saw_placeholder = false
+      for _, m in ipairs(last_request.messages or {}) do
         if type(m.content) == "table" then
           for _, part in ipairs(m.content) do
-            if part.type == "image_url" and type(part.image_url) == "table"
-              and part.image_url.url == expected_url then
-              saw_original_after_change = true
-            end
+            if part.type == "image_url" then saw_image_part = true end
           end
+        elseif m.role == "user" and type(m.content) == "string"
+          and m.content:find("[Image loaded:", 1, true) then
+          saw_placeholder = true
         end
       end
-      T.assert_true(saw_original_after_change, "chat image changed after source file changed")
+      T.assert_true(saw_placeholder, "placeholder was not preserved after resume")
+      T.assert_true(not saw_image_part, "image bytes were rebuilt from disk after restart")
+      T.assert_true(not T.json.encode(last_request):find("base64", 1, true))
       local tools_names = {}
-      for _, def in ipairs(log2[#log2].json.tools or {}) do
+      for _, def in ipairs(last_request.tools or {}) do
         tools_names[def["function"].name] = true
       end
       T.assert_true(tools_names.read_image == nil, "read_image tool should be off without --read-images")

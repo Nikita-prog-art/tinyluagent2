@@ -39,6 +39,7 @@ function Agent.new(opts)
   self.session_id = opts.session_id or util.unique_id("sess_")
   self.jobs = {}
   self.pending_images = {}
+  self.images = {}
   self.handoff_pending = nil
   self.handoff_notify_tokens = tonumber(opts.handoff_notify_tokens) or HANDOFF_NOTIFY_TOKENS
   self.handoff_notified = opts.handoff_notified == true
@@ -67,6 +68,11 @@ function Agent:_history_changed()
       util.warn("history change callback failed: %s", tostring(err))
     end
   end
+end
+
+function Agent:clear_images()
+  self.images = {}
+  self.pending_images = {}
 end
 
 function Agent:add_user(content)
@@ -364,6 +370,7 @@ function Agent:handoff(file_path)
     system,
     { role = "user", content = data },
   }
+  self:clear_images()
   self.handoff_pending = nil
   self.handoff_notified = false
   if self.on_after_handoff then
@@ -395,7 +402,10 @@ function Agent:run_until_final(opts)
     local waited = false
     self:absorb_notifications()
     local tools_defs = self:tool_definitions()
-    local resp, err = llm.chat(self.llm_config, self.messages, tools_defs, opts)
+    local llm_opts = {}
+    for k, v in pairs(opts) do llm_opts[k] = v end
+    llm_opts.images = self.images
+    local resp, err = llm.chat(self.llm_config, self.messages, tools_defs, llm_opts)
     if not resp then return nil, err end
     local msg = resp.message
     self.messages[#self.messages + 1] = msg
@@ -443,10 +453,16 @@ function Agent:run_until_final(opts)
         local images = self.pending_images
         self.pending_images = {}
         for _, image in ipairs(images) do
+          self.images[image.id] = {
+            path = image.path,
+            mime = image.mime,
+            data_url = image.data_url,
+          }
           self.messages[#self.messages + 1] = {
             role = "user",
-            content = string.format("[Image loaded: %s]", tostring(image.source_path or image.path)),
+            content = string.format("[Image loaded: %s]", tostring(image.path)),
             image_path = image.path,
+            image_id = image.id,
           }
           self:_history_changed()
         end

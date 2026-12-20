@@ -287,40 +287,26 @@ local function retryable_status(status)
   return status == 408 or status == 409 or status == 425 or status == 429 or status >= 500
 end
 
-local function image_data_url(path)
-  local data, err = util.read_file(path)
-  if not data then
-    return nil, "cannot read image " .. tostring(path) .. ": " .. tostring(err)
-  end
-  local mime = util.image_mime(data)
-  if not mime then
-    return nil, "unsupported image format: " .. tostring(path)
-  end
-  local encoded = util.base64_encode(data)
-  if encoded == nil then return nil, "cannot base64-encode image: " .. tostring(path) end
-  return "data:" .. mime .. ";base64," .. encoded
-end
-
-local function prepare_messages(messages)
+local function prepare_messages(messages, images)
   local out = {}
   for i = 1, #messages do
     local m = messages[i]
-    if type(m) == "table" and m.image_path ~= nil then
-      if m.role ~= "user" then
-        return nil, "image_path is only supported on user messages"
+    if type(m) == "table" and (m.image_id ~= nil or m.image_path ~= nil) then
+      local img = m.image_id and type(images) == "table" and images[m.image_id] or nil
+      if type(img) == "table" and type(img.data_url) == "string" then
+        out[#out + 1] = {
+          role = "user",
+          content = {
+            { type = "text", text = tostring(m.content or "") },
+            { type = "image_url", image_url = { url = img.data_url } },
+          },
+        }
+      else
+        -- Image bytes live only in RAM. After handoff/reset or a process
+        -- restart, keep just the textual placeholder and never re-read the
+        -- (possibly changed) file from disk.
+        out[#out + 1] = { role = "user", content = tostring(m.content or "") }
       end
-      if type(m.image_path) ~= "string" or m.image_path == "" then
-        return nil, "invalid image_path in conversation"
-      end
-      local url, err = image_data_url(m.image_path)
-      if not url then return nil, err end
-      out[#out + 1] = {
-        role = "user",
-        content = {
-          { type = "text", text = tostring(m.content or "") },
-          { type = "image_url", image_url = { url = url } },
-        },
-      }
     else
       out[#out + 1] = m
     end
@@ -334,8 +320,7 @@ end
 function M.chat(config, messages, tools, opts)
   opts = opts or {}
   local use_stream = config.stream ~= false
-  local prepared, perr = prepare_messages(messages)
-  if not prepared then return nil, perr end
+  local prepared = prepare_messages(messages, opts.images)
   local payload = {
     model = config.model,
     messages = prepared,

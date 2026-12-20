@@ -69,6 +69,11 @@ local function valid_message(message)
     if type(message.image_path) ~= "string" or message.image_path == "" then return false end
     if message.image_path:find("\0", 1, true) then return false end
   end
+  if message.image_id ~= nil then
+    if message.role ~= "user" then return false end
+    if type(message.image_id) ~= "string" or message.image_id == "" then return false end
+    if message.image_id:find("\0", 1, true) then return false end
+  end
   if message.role == "tool" then
     if type(message.tool_call_id) ~= "string" or message.tool_call_id == "" then return false end
     if type(message.content) ~= "string" then return false end
