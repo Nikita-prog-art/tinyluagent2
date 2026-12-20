@@ -303,9 +303,16 @@ local function prepare_messages(messages, images)
         }
       else
         -- Image bytes live only in RAM. After handoff/reset or a process
-        -- restart, keep just the textual placeholder and never re-read the
+        -- restart, report the placeholder as unloaded and never re-read the
         -- (possibly changed) file from disk.
-        out[#out + 1] = { role = "user", content = tostring(m.content or "") }
+        local path = type(m.image_path) == "string" and m.image_path ~= "" and m.image_path or nil
+        local text
+        if path then
+          text = string.format("[Image was unloaded: %s]", path)
+        else
+          text = tostring(m.content or "")
+        end
+        out[#out + 1] = { role = "user", content = text }
       end
     else
       out[#out + 1] = m

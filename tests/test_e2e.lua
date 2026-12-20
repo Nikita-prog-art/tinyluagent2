@@ -116,7 +116,7 @@ return function(T)
             if part.type == "image_url" then saw_image_part = true end
           end
         elseif m.role == "user" and type(m.content) == "string"
-          and m.content:find("[Image loaded:", 1, true) then
+          and m.content:find("[Image was unloaded:", 1, true) then
           saw_placeholder = true
         end
       end
