@@ -18,6 +18,32 @@ function M.defaults()
   }
 end
 
+local function api_error_message(err)
+  if err == nil or err == json.null then return nil end
+  if type(err) == "table" then
+    local etype = type(err.type) == "string" and err.type or nil
+    local msg = type(err.message) == "string" and err.message or nil
+    if etype and msg then return etype .. ": " .. msg end
+    if msg then return msg end
+    if etype then return etype end
+    return "unknown API error"
+  end
+  return tostring(err)
+end
+
+local function transport_retryable(err)
+  local msg = tostring(err or "")
+  for _, needle in ipairs({
+    "invalid URL", "unsupported URL", "missing host in URL", "invalid port in URL",
+    "newline in URL", "http method must", "certificate verification failed",
+    "TLS handshake failed", "cannot enable TLS", "header names and values",
+    "invalid character in header",
+  }) do
+    if msg:find(needle, 1, true) then return false end
+  end
+  return true
+end
+
 local function endpoint(base_url)
   local url = (base_url or ""):gsub("/+$", "")
   if url:match("/chat/completions$") then return url end
@@ -70,6 +96,7 @@ local function new_sse_parser(on_delta)
     data_lines = {},
     event = nil,
     saw_event = false,
+    saw_choice = false,
     done = false,
     error = nil,
     content = "",
@@ -82,12 +109,16 @@ local function new_sse_parser(on_delta)
   }
 
   function parser:_object(obj)
+    if obj.error ~= nil and obj.error ~= json.null then
+      self.error = "API error event: " .. tostring(api_error_message(obj.error))
+      return
+    end
     if type(obj.model) == "string" then self.model = obj.model end
     if type(obj.usage) == "table" and obj.usage ~= json.null then self.usage = obj.usage end
     local choices = obj.choices
     if type(choices) ~= "table" or choices == json.null then return end
     for _, choice in ipairs(choices) do
-      if type(choice) == "table" then
+      if type(choice) == "table" and choice ~= json.null then
         if choice.finish_reason ~= nil and choice.finish_reason ~= json.null then
           self.finish_reason = choice.finish_reason
         end
@@ -100,6 +131,7 @@ local function new_sse_parser(on_delta)
           end
         end
         if delta then
+          self.saw_choice = true
           if type(delta.content) == "string" and delta.content ~= "" then
             self.content = self.content .. delta.content
             if self.on_delta then self.on_delta("content", delta.content) end
@@ -293,7 +325,7 @@ function M.chat(config, messages, tools, opts)
       end,
     })
     if not res then
-      return nil, "LLM request failed: " .. tostring(err), true
+      return nil, "LLM request failed: " .. tostring(err), transport_retryable(err)
     end
     if res.status < 200 or res.status >= 300 then
       local detail = util.truncate(res.body or "", 2000)
@@ -311,6 +343,9 @@ function M.chat(config, messages, tools, opts)
       end
       if not parser.saw_event then
         return nil, "LLM SSE response contained no data events", true
+      end
+      if not parser.saw_choice then
+        return nil, "LLM SSE response contained no valid choices", true
       end
       if not parser.done then
         return nil, "LLM SSE stream ended before [DONE]", true
@@ -332,7 +367,10 @@ function M.chat(config, messages, tools, opts)
 
     local ok, decoded = pcall(json.decode, res.body)
     if not ok then return nil, "LLM returned invalid JSON: " .. tostring(decoded), false end
-    if type(decoded) ~= "table" then return nil, "LLM returned non-object JSON", false end
+    if type(decoded) ~= "table" or decoded == json.null then return nil, "LLM returned non-object JSON", false end
+    if decoded.error ~= nil and decoded.error ~= json.null then
+      return nil, "LLM API error: " .. tostring(api_error_message(decoded.error)), true
+    end
     local choices = decoded.choices
     if type(choices) ~= "table" or #choices == 0 then
       return nil, "LLM response has no choices: " .. util.truncate(res.body or "", 1000), false

@@ -149,6 +149,12 @@ local function set_socket_timeout(fd, timeout_ms)
   return true
 end
 
+local function remaining_ms(deadline)
+  local rem = deadline - util.now_ms()
+  if rem <= 0 then return nil, "request timeout" end
+  return rem
+end
+
 local function connect_tcp(host, port, connect_timeout_ms, io_timeout_ms)
   local hints = ffi.new("struct addrinfo")
   hints.ai_family = AF_UNSPEC
@@ -221,13 +227,20 @@ local function connect_tcp(host, port, connect_timeout_ms, io_timeout_ms)
   return nil, last_err
 end
 
-local function plain_conn(fd)
-  local conn = { fd = fd, closed = false }
+local function plain_conn(fd, deadline)
+  local conn = { fd = fd, closed = false, deadline = deadline }
+  function conn:prepare_io()
+    local rem, rerr = remaining_ms(self.deadline)
+    if not rem then return nil, rerr end
+    return set_socket_timeout(self.fd, rem)
+  end
   function conn:send(data)
     local len = #data
     local p = ffi.cast("const uint8_t *", data)
     local off = 0
     while off < len do
+      local tok, terr = self:prepare_io()
+      if not tok then return nil, terr end
       local n = C.send(self.fd, p + off, len - off, 0)
       if n < 0 then
         local e = ffi.errno()
@@ -249,6 +262,8 @@ local function plain_conn(fd)
   function conn:recv(n)
     local buf = ffi.new("uint8_t[?]", n)
     while true do
+      local tok, terr = self:prepare_io()
+      if not tok then return nil, terr end
       local r = C.recv(self.fd, buf, n, 0)
       if r > 0 then return ffi.string(buf, r) end
       if r == 0 then return "" end
@@ -272,14 +287,21 @@ local function plain_conn(fd)
   return conn
 end
 
-local function ssl_conn_wrap(fd, ssl_conn, lib, crypto)
-  local conn = { fd = fd, ssl = ssl_conn, closed = false, lib = lib, crypto = crypto }
+local function ssl_conn_wrap(fd, ssl_conn, lib, crypto, deadline)
+  local conn = { fd = fd, ssl = ssl_conn, closed = false, lib = lib, crypto = crypto, deadline = deadline }
+  function conn:prepare_io()
+    local rem, rerr = remaining_ms(self.deadline)
+    if not rem then return nil, rerr end
+    return set_socket_timeout(self.fd, rem)
+  end
   function conn:send(data)
     local len = #data
     local p = ffi.cast("const uint8_t *", data)
     local off = 0
     local tries = 0
     while off < len do
+      local tok, terr = self:prepare_io()
+      if not tok then return nil, terr end
       local n = lib.SSL_write(self.ssl, p + off, len - off)
       if n > 0 then
         off = off + n
@@ -302,6 +324,8 @@ local function ssl_conn_wrap(fd, ssl_conn, lib, crypto)
     local buf = ffi.new("uint8_t[?]", n)
     local tries = 0
     while true do
+      local tok, terr = self:prepare_io()
+      if not tok then return nil, terr end
       local r = lib.SSL_read(self.ssl, buf, n)
       if r > 0 then return ffi.string(buf, r) end
       if r == 0 then
@@ -336,7 +360,7 @@ local function ssl_conn_wrap(fd, ssl_conn, lib, crypto)
   return conn
 end
 
-local function connect_tls(fd, host)
+local function connect_tls(fd, host, deadline)
   local lib, crypto, err = load_openssl()
   if not lib then return nil, err end
   local ctx, cerr = tls_context()
@@ -358,6 +382,16 @@ local function connect_tls(fd, host)
   end
   local tries = 0
   while true do
+    local rem, rerr = remaining_ms(deadline)
+    if not rem then
+      lib.SSL_free(ssl_conn)
+      return nil, rerr
+    end
+    local tok, terr = set_socket_timeout(fd, rem)
+    if not tok then
+      lib.SSL_free(ssl_conn)
+      return nil, terr
+    end
     local r = lib.SSL_connect(ssl_conn)
     if r == 1 then break end
     local code = lib.SSL_get_error(ssl_conn, r)
@@ -382,36 +416,7 @@ local function connect_tls(fd, host)
     lib.SSL_free(ssl_conn)
     return nil, msg
   end
-  return ssl_conn_wrap(fd, ssl_conn, lib, crypto)
-end
-
-local function decode_chunked(raw)
-  local out = {}
-  local pos = 1
-  local len = #raw
-  while true do
-    local line_end = raw:find("\r\n", pos, true)
-    if not line_end then return nil, "malformed chunked response" end
-    local line = raw:sub(pos, line_end - 1)
-    local size_hex = line:match("^%s*([%x]+)")
-    if not size_hex then return nil, "malformed chunk size" end
-    local size = tonumber(size_hex, 16)
-    if not size then return nil, "malformed chunk size" end
-    pos = line_end + 2
-    if size == 0 then
-      -- Consume optional trailers until the terminating blank line.
-      if raw:sub(pos, pos + 1) == "\r\n" then return table.concat(out) end
-      local trailers_end = raw:find("\r\n\r\n", pos, true)
-      if trailers_end then return table.concat(out) end
-      if pos > len then return table.concat(out) end
-      return nil, "malformed chunk trailer"
-    end
-    if pos + size - 1 > len then return nil, "truncated chunk" end
-    out[#out + 1] = raw:sub(pos, pos + size - 1)
-    pos = pos + size
-    if raw:sub(pos, pos + 1) ~= "\r\n" then return nil, "missing chunk CRLF" end
-    pos = pos + 2
-  end
+  return ssl_conn_wrap(fd, ssl_conn, lib, crypto, deadline)
 end
 
 local function parse_response(conn, max_bytes, opts)
@@ -544,7 +549,7 @@ local function parse_response(conn, max_bytes, opts)
   }
 end
 
-local function build_request(method, url, host, port, default_port, path, headers, body)
+local function build_request(method, host, port, default_port, path, headers, body)
   local hmap = {}
   local function put(k, v, overwrite)
     if type(k) ~= "string" or type(v) ~= "string" then
@@ -587,28 +592,35 @@ function M.request(opts)
   if type(opts) ~= "table" then return nil, "http.request: opts table required" end
   local url_info, uerr = parse_url(opts.url)
   if not url_info then return nil, uerr end
+  if opts.method ~= nil and type(opts.method) ~= "string" then
+    return nil, "http method must be a string"
+  end
   local method = (opts.method or "GET"):upper()
-  if method:find("[^A-Z]") then return nil, "invalid HTTP method" end
+  if method == "" or method:find("[^A-Z]") then return nil, "invalid HTTP method" end
   local body = opts.body
   if body ~= nil and type(body) ~= "string" then return nil, "http body must be a string" end
-  local ok, request_text = pcall(build_request, method, opts.url, url_info.host, url_info.port,
+  local ok, request_text = pcall(build_request, method, url_info.host, url_info.port,
     url_info.default_port, url_info.path, opts.headers, body)
   if not ok then return nil, request_text end
   local timeout_ms = opts_timeout_ms(opts)
   local max_bytes = tonumber(opts.max_response_bytes) or (32 * 1024 * 1024)
+  local deadline = util.now_ms() + timeout_ms
 
   local connect_ms = tonumber(opts.connect_timeout_ms) or math.min(timeout_ms, 10000)
+  local rem = remaining_ms(deadline)
+  if not rem then return nil, "request timeout" end
+  if connect_ms > rem then connect_ms = rem end
   local fd, cerr = connect_tcp(url_info.host, url_info.port, connect_ms, timeout_ms)
   if not fd then return nil, cerr end
   local conn
   if url_info.scheme == "https" then
-    conn, cerr = connect_tls(fd, url_info.host)
+    conn, cerr = connect_tls(fd, url_info.host, deadline)
     if not conn then
       C.close(fd)
       return nil, cerr
     end
   else
-    conn = plain_conn(fd)
+    conn = plain_conn(fd, deadline)
   end
 
   local call_ok, res, err = pcall(function()

@@ -119,8 +119,12 @@ function M.write_file(path, data)
   local f, err = io.open(path, "wb")
   if not f then return nil, err end
   local ok, werr = f:write(data)
-  f:close()
-  if not ok then return nil, werr end
+  if not ok then
+    f:close()
+    return nil, werr
+  end
+  local cok, cerr = f:close()
+  if not cok then return nil, cerr end
   return true
 end
 
@@ -173,8 +177,14 @@ function M.mkdir_p(path)
       built = built .. "/" .. part
     end
     local r = C.mkdir(built, 493) -- 0755
-    if r ~= 0 and ffi.errno() ~= 17 then -- EEXIST
-      return nil, string.format("mkdir %s: %s", built, ffi.string(C.strerror(ffi.errno())))
+    if r ~= 0 then
+      local e = ffi.errno()
+      if e ~= 17 then -- EEXIST
+        return nil, string.format("mkdir %s: %s", built, ffi.string(C.strerror(e)))
+      end
+      if not M.is_dir(built) then
+        return nil, string.format("mkdir %s: path exists and is not a directory", built)
+      end
     end
   end
   return true
@@ -243,6 +253,12 @@ function M.join(a, b)
   if not b or b == "" then return a end
   if a:sub(-1) == "/" then return a .. b end
   return a .. "/" .. b
+end
+
+function M.output_limit()
+  local n = tonumber(M.getenv("AGENT_OUTPUT_LIMIT_BYTES", "200000"))
+  if not n or n < 1 then return 200000 end
+  return math.floor(n)
 end
 
 function M.sanitize_name(name)
@@ -357,9 +373,9 @@ function M.read_file_tail(path, max_bytes)
 end
 
 local LOCK_EX, LOCK_NB, LOCK_UN = 2, 4, 8
-local O_RDWR, O_CREAT, LOCK_MODE = 2, 64, 384 -- 0600
+local O_RDWR, O_CREAT, O_CLOEXEC, LOCK_MODE = 2, 64, 524288, 384 -- 0600
 function M.lock_file(path, timeout_ms)
-  local fd = C.open(path, bit.bor(O_RDWR, O_CREAT), LOCK_MODE)
+  local fd = C.open(path, bit.bor(O_RDWR, O_CREAT, O_CLOEXEC), LOCK_MODE)
   if fd < 0 then return nil, ffi.string(C.strerror(ffi.errno())) end
   local deadline = timeout_ms and (M.now_ms() + timeout_ms) or nil
   while true do

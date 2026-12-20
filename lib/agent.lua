@@ -39,7 +39,7 @@ function Agent.new(opts)
   self.jobs = {}
   self.handoff_pending = nil
   self.handoff_notify_tokens = tonumber(opts.handoff_notify_tokens) or HANDOFF_NOTIFY_TOKENS
-  self.handoff_notified = false
+  self.handoff_notified = opts.handoff_notified == true
   self.messages = opts.messages or {}
   self.system_prompt_base = opts.system_prompt
   self.main_load_files = opts.main_load_files or {}
@@ -347,6 +347,12 @@ function Agent:handoff(file_path)
   }
   self.handoff_pending = nil
   self.handoff_notified = false
+  if self.on_after_handoff then
+    local ok, serr = self.on_after_handoff()
+    if not ok then
+      util.warn("cannot save session after handoff: %s", tostring(serr))
+    end
+  end
   util.info("handoff loaded from %s (%d bytes)", path, #data)
   return true
 end
@@ -354,9 +360,20 @@ end
 function Agent:run_until_final(opts)
   opts = opts or {}
   local max_iter = tonumber(opts.max_iterations) or self.max_iterations
-  for iter = 1, max_iter do
+  local llm_calls = 0
+  local extra_used = false
+  local allow_extra = false
+  while true do
+    if llm_calls >= max_iter then
+      if not allow_extra or extra_used then break end
+      extra_used = true
+      allow_extra = false
+    end
+    llm_calls = llm_calls + 1
+    local iter = llm_calls
     local handoff_applied = false
     local final_content = nil
+    local waited = false
     self:absorb_notifications()
     local tools_defs = self:tool_definitions()
     local resp, err = llm.chat(self.llm_config, self.messages, tools_defs, opts)
@@ -430,7 +447,6 @@ function Agent:run_until_final(opts)
       end
     else
       local content = msg.content or ""
-      local waited = false
       if opts.wait_jobs and tools.has_pending_jobs(self) then
         waited = true
         local timeout = tonumber(self.config.background_wait_ms) or 60000
@@ -464,6 +480,10 @@ function Agent:run_until_final(opts)
       if not waited then final_content = content end
     end
 
+    if (handoff_applied or waited) and llm_calls >= max_iter then
+      allow_extra = true
+    end
+
     local notified = false
     if not handoff_applied then
       if final_content ~= nil and iter >= max_iter then
@@ -475,7 +495,7 @@ function Agent:run_until_final(opts)
     if final_content ~= nil then
       if not notified then
         return final_content, {
-          iterations = iter,
+          iterations = llm_calls,
           usage = resp.usage,
           model = resp.model,
           streamed = resp.streamed == true,
@@ -495,7 +515,7 @@ function Agent:run_turn(content, opts)
 end
 
 function Agent:shutdown(kill_jobs)
-  tools.cleanup_jobs(self, kill_jobs == true)
+  tools.cleanup_jobs(self, kill_jobs ~= false)
   if self.subagents then self.subagents:shutdown() end
 end
 

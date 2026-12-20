@@ -374,6 +374,7 @@ local function persist_session()
   return ok, err
 end
 agent.on_notifications_pending = persist_session
+agent.on_after_handoff = persist_session
 
 local function cleanup()
   if integration_manager then

@@ -106,6 +106,30 @@ return function(T)
     end)
   end)
 
+  T.test("timeout_ms bounds the whole request, not each read", function()
+    T.with_server("tests/fixtures/http_mock.lua", {}, function(server)
+      local started = util.now_ms()
+      local r, err = http.request({
+        url = server.url .. "/drip",
+        timeout_ms = 250,
+        connect_timeout_ms = 250,
+      })
+      local elapsed = util.now_ms() - started
+      T.assert_true(r == nil, "drip response should time out")
+      T.assert_contains(err, "timeout")
+      T.assert_true(elapsed < 1200, "total request timeout took too long: " .. tostring(elapsed))
+    end)
+  end)
+
+  T.test("rejects non-string HTTP methods without throwing", function()
+    T.with_server("tests/fixtures/http_mock.lua", {}, function(server)
+      local ok, r, err = pcall(http.request, { method = 123, url = server.url .. "/hello" })
+      T.assert_true(ok, tostring(r))
+      T.assert_true(r == nil)
+      T.assert_contains(err, "method")
+    end)
+  end)
+
   T.test("connects over HTTPS with OpenSSL FFI and verifies the hostname", function()
     local cert = T.util.join(T.root, "tests/fixtures/tls/localhost.crt")
     local key = T.util.join(T.root, "tests/fixtures/tls/localhost.key")

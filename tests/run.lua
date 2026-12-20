@@ -243,6 +243,8 @@ local files = {
   "tests/test_http.lua",
   "tests/test_llm.lua",
   "tests/test_tools.lua",
+  "tests/test_session.lua",
+  "tests/test_subagent.lua",
   "tests/test_integrations.lua",
   "tests/test_e2e.lua",
 }

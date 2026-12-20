@@ -80,6 +80,60 @@ return function(T)
     T.assert_true(not result.stdout:find("BEGIN", 1, true))
   end)
 
+  T.test("relative redirect paths are resolved in parent cwd, not child cwd", function()
+    local child_dir = T.tmp_dir("proc-relative-cwd")
+    local rel = ".tmp/proc-relative-" .. util.unique_id("") .. ".out"
+    local abs = util.join(T.root, rel)
+    util.mkdir_p(util.dirname(abs))
+    os.remove(abs)
+    local job = proc.spawn({ "/bin/sh", "-c", "pwd" }, {
+      cwd = child_dir,
+      stdout_path = rel,
+      stderr_path = rel,
+      keep_files = true,
+    })
+    T.assert_true(job ~= nil)
+    local result = proc.wait(job, 1000, { kill_on_timeout = true, keep_files = true })
+    T.assert_eq(result.exit_code, 0, result.stderr)
+    local data = util.read_file(abs)
+    T.assert_true(data ~= nil, "redirect file missing at parent-relative path " .. abs)
+    T.assert_contains(data, child_dir)
+    os.remove(abs)
+  end)
+
+  T.test("child reports chdir failure to captured stderr", function()
+    local dir = T.tmp_dir("proc-chdir-fail")
+    local out = util.join(dir, "out")
+    local err = util.join(dir, "err")
+    local r = proc.run({ "/bin/sh", "-c", "true" }, {
+      cwd = util.join(dir, "missing"),
+      stdout_path = out,
+      stderr_path = err,
+      keep_files = true,
+      timeout_ms = 1000,
+    })
+    T.assert_eq(r.exit_code, 126)
+    T.assert_contains(r.stderr, "chdir")
+  end)
+
+  T.test("lock fd is not inherited by spawned children", function()
+    local dir = T.tmp_dir("proc-lock-inherit")
+    local lock_path = util.join(dir, "lock")
+    local lock = util.lock_file(lock_path, 1000)
+    T.assert_true(lock ~= nil)
+    local job = proc.spawn({ "/bin/sh", "-c", "sleep 0.4" }, { new_pgroup = true })
+    T.assert_true(job ~= nil)
+    util.unlock_file(lock)
+    util.sleep(50)
+    local started = util.now_ms()
+    local second, err = util.lock_file(lock_path, 200)
+    local elapsed = util.now_ms() - started
+    if second then util.unlock_file(second) end
+    proc.wait(job, 2000, { kill_on_timeout = true })
+    T.assert_true(second ~= nil, "child inherited lock fd: " .. tostring(err))
+    T.assert_true(elapsed < 150, "lock acquisition blocked for " .. tostring(elapsed) .. "ms")
+  end)
+
   T.test("polls a background job and reads its output", function()
     local dir = T.tmp_dir("proc-bg")
     local out = util.join(dir, "out")

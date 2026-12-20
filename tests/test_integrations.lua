@@ -83,6 +83,64 @@ return {
     T.assert_contains(bad_err, "required")
   end)
 
+  T.test("reload stops old module before executing new top-level code", function()
+    local ws = T.tmp_dir("integrations-top-level-order")
+    local manager = IntegrationManager.new({
+      workspace = ws,
+      state_dir = util.join(ws, ".agent/integrations"),
+    })
+    local log_path = util.join(ws, "order.log")
+    local integration_path = util.join(ws, "order.lua")
+    local function source(tag)
+      return string.format([[
+local function append(v)
+  local f = assert(io.open(%q, "ab"))
+  f:write(v .. "\n")
+  f:close()
+end
+append("top-%s")
+return {
+  name = "order",
+  init = function() append("init-%s") end,
+  stop = function() append("stop-%s") end,
+}
+]], log_path, tag, tag, tag)
+    end
+    assert(util.write_file(integration_path, source("1")))
+    local entry, err = manager:load_path(integration_path)
+    T.assert_true(entry ~= nil, err)
+    assert(util.write_file(integration_path, source("2")))
+    local entry2, err2 = manager:reload(integration_path)
+    T.assert_true(entry2 ~= nil, err2)
+    manager:stop_all()
+    local events = {}
+    for line in (util.read_file(log_path) or ""):gmatch("[^\n]+") do events[#events + 1] = line end
+    T.assert_eq(table.concat(events, ","), "top-1,init-1,stop-1,top-2,init-2,stop-2")
+  end)
+
+  T.test("integration returning false, err becomes a tool error", function()
+    local ws = T.tmp_dir("integrations-false-error")
+    local manager = IntegrationManager.new({
+      workspace = ws,
+      state_dir = util.join(ws, ".agent/integrations"),
+    })
+    local path = util.join(ws, "false_err.lua")
+    assert(util.write_file(path, [[
+return {
+  name = "failer",
+  tools = {
+    fail = { run = function() return false, "expected failure" end },
+  },
+}
+]]))
+    local entry, err = manager:load_path(path)
+    T.assert_true(entry ~= nil, err)
+    local result, rerr = manager:call_tool("failer", "fail", {})
+    T.assert_true(result == nil)
+    T.assert_contains(rerr, "expected failure")
+    manager:stop_all()
+  end)
+
   T.test("integrations load in the normal Lua environment", function()
     local ws = T.tmp_dir("integrations-full-env")
     local manager = IntegrationManager.new({

@@ -463,33 +463,85 @@ function Manager:collect_notifications()
     self:_sync_worker(sub)
     local nseq = sub.parent_notify_seen + 1
     while util.file_exists(notify_path(sub.dir, nseq)) do
-      local msg, merr = util.read_json_file(notify_path(sub.dir, nseq))
+      local path = notify_path(sub.dir, nseq)
+      local msg, merr = util.read_json_file(path)
       ack[#ack + 1] = { sub = id, kind = "message", seq = nseq }
-      if msg then
+      if type(msg) == "table" then
+        local from = type(msg.from) == "string" and msg.from or id
+        local text = type(msg.text) == "string" and msg.text
+        if text then
+          notifications[#notifications + 1] = {
+            kind = "message",
+            from = from,
+            seq = nseq,
+            text = text,
+          }
+        else
+          util.warn("invalid subagent message %s: missing text", path)
+          notifications[#notifications + 1] = {
+            kind = "message",
+            from = from,
+            seq = nseq,
+            text = "Error: invalid subagent message file " .. path .. " (missing text)",
+          }
+        end
+      else
+        util.warn("cannot read subagent message %s: %s", path, tostring(merr))
         notifications[#notifications + 1] = {
           kind = "message",
-          from = msg.from or id,
+          from = id,
           seq = nseq,
-          text = msg.text or "",
+          text = "Error: cannot read subagent message file " .. path .. ": " .. tostring(merr or "invalid JSON"),
         }
-      else
-        util.warn("cannot read subagent message %s: %s", notify_path(sub.dir, nseq), tostring(merr))
       end
       nseq = nseq + 1
     end
     for seq = 1, sub.next_seq do
       if sub.pending[seq] and not sub.notified[seq] and self:_response_exists(sub, seq) then
-        local response = self:_read_response(sub, seq)
-        if response then
-          notifications[#notifications + 1] = {
+        local path = response_path(sub.dir, seq)
+        local response, rerr = self:_read_response(sub, seq)
+        local item
+        if type(response) ~= "table" then
+          util.warn("cannot read subagent response %s: %s", path, tostring(rerr or "invalid JSON"))
+          item = {
             subagent_id = id,
             seq = seq,
-            ok = response.ok == true,
-            content = response.content,
-            error = response.error,
+            ok = false,
+            error = "invalid subagent response file " .. path .. ": " .. tostring(rerr or "expected object"),
           }
-          ack[#ack + 1] = { sub = id, kind = "response", seq = seq }
+        elseif response.ok == true then
+          if type(response.content) == "string" then
+            item = {
+              subagent_id = id,
+              seq = seq,
+              ok = true,
+              content = response.content,
+            }
+          else
+            item = {
+              subagent_id = id,
+              seq = seq,
+              ok = false,
+              error = "invalid subagent response file " .. path .. ": content must be a string",
+            }
+          end
+        elseif response.ok == false then
+          item = {
+            subagent_id = id,
+            seq = seq,
+            ok = false,
+            error = type(response.error) == "string" and response.error or "subagent failed",
+          }
+        else
+          item = {
+            subagent_id = id,
+            seq = seq,
+            ok = false,
+            error = "invalid subagent response file " .. path .. ": ok must be boolean",
+          }
         end
+        notifications[#notifications + 1] = item
+        ack[#ack + 1] = { sub = id, kind = "response", seq = seq }
       end
     end
   end
@@ -602,6 +654,9 @@ function Manager.worker_main(dir)
   util.mkdir_p(util.join(dir, "inbox"))
   util.mkdir_p(util.join(dir, "responses"))
   local history_path = util.join(dir, "history.json")
+  local state_path = util.join(dir, "worker_state.json")
+  local saved_state = util.read_json_file(state_path)
+  local handoff_notified = type(saved_state) == "table" and saved_state.handoff_notified == true
   local messages = util.read_json_file(history_path) or {}
   if type(messages) ~= "table" then messages = {} end
   local system = { role = "system", content = prompts.subagent(workspace, config.parent_id, config.parent_workspace) }
@@ -633,7 +688,21 @@ function Manager.worker_main(dir)
     parent_notify_dir = config.notify_dir,
     messages = messages,
     system_prompt = system.content,
+    handoff_notified = handoff_notified,
   })
+  local function save_worker_state()
+    local ok, err = util.write_json_file(state_path, {
+      handoff_notified = agent.handoff_notified == true,
+    })
+    if not ok then util.warn("cannot save subagent state: %s", tostring(err)) end
+    return ok, err
+  end
+  agent.on_after_handoff = function()
+    local ok, err = util.write_json_file(history_path, agent.messages)
+    if not ok then util.warn("cannot save subagent history after handoff: %s", tostring(err)) end
+    save_worker_state()
+    return ok, err
+  end
   local idle_ms = tonumber(config.idle_ms) or 120000
   local last_activity = util.now_ms()
   local poll_ms = tonumber(os.getenv("AGENT_SUBAGENT_POLL_MS") or "50") or 50
@@ -667,10 +736,22 @@ function Manager.worker_main(dir)
       local out_path = response_path(dir, seq)
       if util.file_exists(in_path) and not util.file_exists(out_path) then
         local msg, merr = util.read_json_file(in_path)
-        if not msg then
-          util.warn("cannot read subagent inbox %s: %s", in_path, tostring(merr))
+        if type(msg) ~= "table" or type(msg.text) ~= "string" then
+          local reason = type(msg) ~= "table" and (merr or "expected object") or "missing text"
+          util.warn("invalid subagent inbox %s: %s", in_path, tostring(reason))
+          local rok, rerr = util.write_json_file(out_path, {
+            seq = seq,
+            ok = false,
+            error = "invalid subagent inbox message " .. in_path .. ": " .. tostring(reason),
+          })
+          if not rok then
+            util.warn("cannot write subagent response %d: %s", seq, tostring(rerr))
+            fatal = true
+          else
+            processed = true
+          end
         else
-          local text = type(msg.text) == "string" and msg.text or ""
+          local text = msg.text
           local consumed = { seq }
           local consumed_set = { [seq] = true }
           local function pump_inbox()
@@ -687,13 +768,14 @@ function Manager.worker_main(dir)
               local p_in = inbox_path(dir, n)
               if util.file_exists(p_in) and not consumed_set[n] then
                 local extra, xerr = util.read_json_file(p_in)
-                if not extra then
-                  util.warn("cannot read subagent inbox %s: %s", p_in, tostring(xerr))
+                if type(extra) ~= "table" or type(extra.text) ~= "string" then
+                  util.warn("invalid subagent inbox %s: %s", p_in,
+                    tostring(xerr or "expected object with text"))
                   break
                 end
                 consumed[#consumed + 1] = n
                 consumed_set[n] = true
-                texts[#texts + 1] = type(extra.text) == "string" and extra.text or ""
+                texts[#texts + 1] = extra.text
               end
             end
             return texts
@@ -706,6 +788,7 @@ function Manager.worker_main(dir)
           })
           local hok, herr = util.write_json_file(history_path, agent.messages)
           if not hok then util.warn("cannot save subagent history: %s", tostring(herr)) end
+          save_worker_state()
           for _, consumed_seq in ipairs(consumed) do
             local response
             if final == nil then
@@ -724,6 +807,10 @@ function Manager.worker_main(dir)
             exit_code = 1
             break
           end
+        end
+        if fatal and exit_code == 0 then
+          exit_code = 1
+          break
         end
       end
     end

@@ -150,22 +150,26 @@ local function validate_commands(mod, name)
   return commands
 end
 
-function Manager:_load_module(path)
+function Manager:_compile_module(path)
   local file, ferr = self:_resolve_file(path)
   if not file then return nil, ferr end
   local chunk, cerr = loadfile(file)
   if not chunk then
     return nil, "cannot load integration " .. file .. ": " .. tostring(cerr)
   end
-  local ok, mod = pcall(chunk)
+  return { file = file, path = file, chunk = chunk }
+end
+
+function Manager:_instantiate_module(compiled)
+  local ok, mod = pcall(compiled.chunk)
   if not ok then
-    return nil, "integration error in " .. file .. ": " .. tostring(mod)
+    return nil, "integration error in " .. compiled.file .. ": " .. tostring(mod)
   end
   if type(mod) ~= "table" then
-    return nil, "integration " .. file .. " must return a table"
+    return nil, "integration " .. compiled.file .. " must return a table"
   end
   if type(mod.name) ~= "string" or mod.name == "" then
-    return nil, "integration " .. file .. " has no name"
+    return nil, "integration " .. compiled.file .. " has no name"
   end
   local name = mod.name
   local tools, terr = validate_tools(mod, name)
@@ -180,12 +184,18 @@ function Manager:_load_module(path)
   return {
     name = name,
     description = type(mod.description) == "string" and mod.description or "",
-    file = file,
-    path = file,
+    file = compiled.file,
+    path = compiled.file,
     module = mod,
     tools = tools,
     commands = commands,
   }, nil
+end
+
+function Manager:_load_module(path)
+  local compiled, err = self:_compile_module(path)
+  if not compiled then return nil, err end
+  return self:_instantiate_module(compiled)
 end
 
 function Manager:_stop_entry(entry)
@@ -199,8 +209,18 @@ function Manager:_stop_entry(entry)
 end
 
 function Manager:load_path(path)
-  local entry, err = self:_load_module(path)
-  if not entry then return nil, err end
+  -- Compile first, but stop an already-loaded module at the same path before
+  -- executing the new chunk so top-level resource setup cannot collide with old state.
+  local compiled, err = self:_compile_module(path)
+  if not compiled then return nil, err end
+  local old_at_path = self.by_path[compiled.path]
+  if old_at_path then
+    self:_stop_entry(old_at_path)
+    self.by_name[old_at_path.name] = nil
+    self.by_path[old_at_path.path] = nil
+  end
+  local entry, ierr = self:_instantiate_module(compiled)
+  if not entry then return nil, ierr end
 
   -- Stop and detach the old integration before the new module's init runs,
   -- so old stop handlers cannot overwrite state written by the new init.
@@ -261,6 +281,9 @@ function Manager:call_tool(integration_name, tool_name, args)
   end
   if result == nil then
     return nil, rerr or ("integration tool '" .. tostring(integration_name) .. "." .. tostring(tool_name) .. "' returned nil")
+  end
+  if result == false and rerr ~= nil then
+    return nil, "integration tool '" .. tostring(integration_name) .. "." .. tostring(tool_name) .. "' failed: " .. tostring(rerr)
   end
   return result, rerr
 end
@@ -327,7 +350,11 @@ function Manager:describe()
       )
     end
   end
-  if not any then return "No integrations are currently loaded." end
+  if not any then
+    local names = sorted_names(self.by_name)
+    if #names == 0 then return "No integrations are currently loaded." end
+    return "Loaded integrations (no tools): " .. table.concat(names, ", ")
+  end
   return "Loaded integrations and tools:\n" .. table.concat(lines, "\n")
 end
 

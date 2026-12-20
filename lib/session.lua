@@ -1,5 +1,6 @@
 -- Persists the main agent conversation so a new process can continue it.
 
+local json = require("lib.json")
 local proc = require("lib.proc")
 local util = require("lib.util")
 
@@ -20,25 +21,68 @@ local function session_data(agent)
   }
 end
 
-local function valid_message(message)
-  if type(message) ~= "table" then return false end
-  if type(message.role) ~= "string" or message.role == "" then return false end
-  if message.content ~= nil and type(message.content) ~= "string" then return false end
-  if message.reasoning_content ~= nil and type(message.reasoning_content) ~= "string" then return false end
-  if message.tool_calls ~= nil then
-    if type(message.tool_calls) ~= "table" then return false end
-    for _, call in ipairs(message.tool_calls) do
-      if type(call) ~= "table" then return false end
-      local fn = call["function"]
-      if type(fn) ~= "table" then return false end
-      if type(fn.name) ~= "string" or type(fn.arguments) ~= "string" then return false end
+local VALID_ROLES = {
+  system = true,
+  user = true,
+  assistant = true,
+  tool = true,
+}
+
+local function valid_tool_calls(tool_calls)
+  if type(tool_calls) ~= "table" or not json.is_array(tool_calls) or #tool_calls == 0 then
+    return false, "tool_calls must be a non-empty array"
+  end
+  local seen = {}
+  for _, call in ipairs(tool_calls) do
+    if type(call) ~= "table" or json.is_array(call) then
+      return false, "tool_call must be an object"
+    end
+    if type(call.id) ~= "string" or call.id == "" then
+      return false, "tool_call has no id"
+    end
+    if seen[call.id] then return false, "duplicate tool_call id" end
+    seen[call.id] = true
+    if call.type ~= "function" then
+      return false, "tool_call type must be 'function'"
+    end
+    local fn = call["function"]
+    if type(fn) ~= "table" or json.is_array(fn) then
+      return false, "tool_call has no function object"
+    end
+    if type(fn.name) ~= "string" or fn.name == "" then
+      return false, "tool_call has no name"
+    end
+    if type(fn.arguments) ~= "string" then
+      return false, "tool_call arguments must be a string"
     end
   end
   return true
 end
 
+local function valid_message(message)
+  if type(message) ~= "table" or json.is_array(message) then return false end
+  if type(message.role) ~= "string" or not VALID_ROLES[message.role] then return false end
+  if message.content ~= nil and type(message.content) ~= "string" then return false end
+  if message.reasoning_content ~= nil and type(message.reasoning_content) ~= "string" then return false end
+  if message.role == "tool" then
+    if type(message.tool_call_id) ~= "string" or message.tool_call_id == "" then return false end
+    if type(message.content) ~= "string" then return false end
+    if message.tool_calls ~= nil then return false end
+    return true
+  end
+  if message.tool_call_id ~= nil then return false end
+  if type(message.content) ~= "string" then return false end
+  if message.role == "assistant" and message.tool_calls ~= nil then
+    local ok = valid_tool_calls(message.tool_calls)
+    if not ok then return false end
+  elseif message.tool_calls ~= nil then
+    return false
+  end
+  return true
+end
+
 local function valid_messages(messages)
-  if type(messages) ~= "table" then return false end
+  if type(messages) ~= "table" or not json.is_array(messages) then return false end
   local count, max_index = 0, 0
   for key in pairs(messages) do
     if type(key) ~= "number" or key < 1 or key ~= math.floor(key) then return false end
@@ -46,8 +90,30 @@ local function valid_messages(messages)
     if key > max_index then max_index = key end
   end
   if count ~= max_index then return false end
+  local pending_tool_ids = nil
   for i = 1, count do
-    if not valid_message(messages[i]) then return false end
+    local message = messages[i]
+    if not valid_message(message) then return false end
+    if message.role == "tool" then
+      if not pending_tool_ids or not pending_tool_ids[message.tool_call_id] then
+        return false
+      end
+      pending_tool_ids[message.tool_call_id] = nil
+    else
+      if pending_tool_ids then
+        for _ in pairs(pending_tool_ids) do return false end
+        pending_tool_ids = nil
+      end
+      if message.role == "assistant" and message.tool_calls then
+        pending_tool_ids = {}
+        for _, call in ipairs(message.tool_calls) do
+          pending_tool_ids[call.id] = true
+        end
+      end
+    end
+  end
+  if pending_tool_ids then
+    for _ in pairs(pending_tool_ids) do return false end
   end
   return true
 end
@@ -57,13 +123,15 @@ function M.load()
   if not util.file_exists(path) then return nil, nil end
   local data, err = util.read_json_file(path)
   if not data then return nil, err end
-  if type(data) ~= "table" then
+  if type(data) ~= "table" or json.is_array(data) then
     return nil, "invalid session file format in " .. path
   end
   if data.version ~= M.VERSION then
     return nil, "unsupported session file format in " .. path
   end
-  if data.session_id ~= nil and (type(data.session_id) ~= "string" or data.session_id == "") then
+  if type(data.session_id) ~= "string" or data.session_id == ""
+    or data.session_id:find("[%c]")
+    or util.sanitize_utf8(data.session_id) ~= data.session_id then
     return nil, "invalid session_id in " .. path
   end
   if not valid_messages(data.messages) then
@@ -97,23 +165,57 @@ end
 local function archive_file(path, session_id)
   local archive, err = new_archive_path(session_id)
   if not archive then return nil, err end
-  local result, rerr = proc.run({ "gzip", "-c", path }, {
-    timeout_ms = 30000,
+  local tmp = archive .. ".tmp"
+  local err_path = archive .. ".err"
+  os.remove(tmp)
+  os.remove(err_path)
+  local function cleanup()
+    os.remove(tmp)
+    os.remove(err_path)
+  end
+
+  local job, jerr = proc.spawn({ "gzip", "-c", path }, {
+    stdout_path = tmp,
+    stderr_path = err_path,
+    keep_files = true,
+    new_pgroup = true,
+  })
+  if not job then
+    cleanup()
+    return nil, jerr or "cannot start gzip"
+  end
+  local result = proc.wait(job, 30000, {
+    kill_on_timeout = true,
+    grace_ms = 500,
     keep_files = true,
   })
-  if not result then
-    return nil, rerr or "cannot run gzip"
-  end
-  if not result.ok then
-    local detail = tostring(result.stderr or ""):gsub("%s+$", "")
+  if not result or not result.ok then
+    local detail = tostring((result and result.stderr) or ""):gsub("%s+$", "")
+    cleanup()
     return nil, string.format("gzip failed (exit %s): %s",
-      tostring(result.exit_code or result.signal), detail)
+      tostring(result and (result.exit_code or result.signal) or "error"), detail)
   end
-  local ok, werr = util.write_atomic(archive, result.stdout)
-  if not ok then
-    os.remove(archive)
-    return nil, werr
+
+  -- Verify the complete compressed stream before exposing/removing anything.
+  local verify_result, verr = proc.run({ "gzip", "-t", tmp }, {
+    timeout_ms = 10000,
+    kill_on_timeout = true,
+  })
+  if not verify_result then
+    cleanup()
+    return nil, "cannot verify archive: " .. tostring(verr)
   end
+  if not verify_result.ok then
+    local detail = tostring(verify_result.stderr or ""):gsub("%s+$", "")
+    cleanup()
+    return nil, "archive verification failed: " .. detail
+  end
+  local renamed, rerr = os.rename(tmp, archive)
+  if not renamed then
+    cleanup()
+    return nil, "cannot finalize archive: " .. tostring(rerr)
+  end
+  os.remove(err_path)
   return archive
 end
 
@@ -134,7 +236,7 @@ function M.archive_existing()
   if not archived then return nil, err end
   local removed, rerr = os.remove(path)
   if not removed then
-    util.warn("cannot remove old session %s after archiving: %s", path, tostring(rerr))
+    return nil, "cannot remove old session after archiving: " .. tostring(rerr)
   end
   return true, archived
 end

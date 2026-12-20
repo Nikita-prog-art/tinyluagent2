@@ -8,6 +8,7 @@ test:
 
 test-docker:
 	docker build -t $(IMAGE) .
+	docker run --rm $(IMAGE) --version
 	docker run --rm --entrypoint sh -v "$$PWD":/workspace -w /workspace $(IMAGE) -c 'luajit tests/run.lua'
 
 run:

@@ -11,6 +11,9 @@ return function(req, state)
   elseif req.path == "/slow" then
     require("lib.util").sleep(500)
     return { status = 200, body = "late" }
+  elseif req.path == "/drip" then
+    return { status = 200, chunked = true, chunk_delay_ms = 80,
+      chunks = { "a", "b", "c", "d", "e", "f" } }
   end
   return { status = 200, body = { ok = true, path = req.path } }
 end

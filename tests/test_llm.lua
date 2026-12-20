@@ -73,6 +73,36 @@ return function(T)
     end)
   end)
 
+  T.test("SSE error event is an error and retried", function()
+    T.with_server("tests/fixtures/llm_sse_error.lua", {}, function(server)
+      local r, err = llm.chat(config(server, { retries = 0 }), {
+        { role = "user", content = "hi" },
+      }, nil, {})
+      T.assert_true(r == nil)
+      T.assert_contains(err, "boom")
+      T.assert_eq(#T.read_log(server.log), 1)
+    end)
+    T.with_server("tests/fixtures/llm_sse_error.lua", {}, function(server)
+      local r, err = llm.chat(config(server, { retries = 1 }), {
+        { role = "user", content = "hi" },
+      }, nil, {})
+      T.assert_true(r ~= nil, err)
+      T.assert_eq(r.message.content, "FINAL")
+      T.assert_eq(#T.read_log(server.log), 2)
+    end)
+  end)
+
+  T.test("SSE null choices are rejected and retried", function()
+    T.with_server("tests/fixtures/llm_sse_null_choice.lua", {}, function(server)
+      local r, err = llm.chat(config(server, { retries = 1 }), {
+        { role = "user", content = "hi" },
+      }, nil, {})
+      T.assert_true(r ~= nil, err)
+      T.assert_eq(r.message.content, "FINAL")
+      T.assert_eq(#T.read_log(server.log), 2)
+    end)
+  end)
+
   T.test("partial SSE stream is retried without duplicate deltas", function()
     T.with_server("tests/fixtures/llm_sse_interrupted.lua", {}, function(server)
       local deltas = {}

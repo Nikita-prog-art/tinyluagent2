@@ -14,7 +14,6 @@ local O_TRUNC = 512
 local WNOHANG = 1
 local SIGTERM = 15
 local SIGKILL = 9
-local OUTPUT_LIMIT = tonumber(util.getenv("AGENT_OUTPUT_LIMIT_BYTES", "200000")) or 200000
 
 local function decode_status(status)
   local sig = bit.band(status, 0x7f)
@@ -41,10 +40,6 @@ local function redirect_child(argv, opts)
       end
     end
   end
-  if opts.cwd then
-    if C.chdir(opts.cwd) ~= 0 then C._exit(126) end
-  end
-
   local in_fd
   if opts.stdin_path then
     in_fd = open_fd(opts.stdin_path, O_RDONLY)
@@ -65,6 +60,16 @@ local function redirect_child(argv, opts)
   if in_fd > 2 then C.close(in_fd) end
   if out_fd > 2 then C.close(out_fd) end
   if err_fd ~= out_fd and err_fd > 2 then C.close(err_fd) end
+  -- Do not leak parent descriptors (locks, sockets, logs) across exec.
+  for fd = 3, 1023 do C.close(fd) end
+  if opts.cwd then
+    if C.chdir(opts.cwd) ~= 0 then
+      local e = ffi.errno()
+      local msg = "proc: chdir " .. tostring(opts.cwd) .. " failed: " .. ffi.string(C.strerror(e)) .. "\n"
+      C.write(2, msg, #msg)
+      C._exit(126)
+    end
+  end
 
   local argc = #argv
   local cargv = ffi.new("char *[?]", argc + 1)
@@ -98,22 +103,28 @@ end
 
 -- Starts a process and returns a job handle immediately. Output is written to
 -- files so the caller can read partial output while the process runs.
+local function parent_abs_path(path)
+  if type(path) ~= "string" or path == "" or path:sub(1, 1) == "/" then return path end
+  return util.abs_path(path, util.cwd() or ".")
+end
+
 function M.spawn(argv, opts)
   opts = opts or {}
   if type(argv) ~= "table" or #argv < 1 then
     return nil, "proc.spawn: argv must be a non-empty table"
   end
   local generated_out, generated_err = false, false
-  local stdout_path = opts.stdout_path
+  local stdout_path = parent_abs_path(opts.stdout_path)
   if not stdout_path then
     stdout_path = temp_path("out")
     generated_out = true
   end
-  local stderr_path = opts.stderr_path
+  local stderr_path = parent_abs_path(opts.stderr_path)
   if not stderr_path then
     stderr_path = opts.stderr_path == nil and (opts.combine and stdout_path or temp_path("err")) or stdout_path
     generated_err = not opts.combine and stderr_path ~= stdout_path
   end
+  local stdin_path = parent_abs_path(opts.stdin_path)
   util.mkdir_p(util.dirname(stdout_path))
   util.mkdir_p(util.dirname(stderr_path))
   ensure_file(stdout_path)
@@ -123,7 +134,7 @@ function M.spawn(argv, opts)
     cwd = opts.cwd,
     env = opts.env,
     new_pgroup = opts.new_pgroup ~= false,
-    stdin_path = opts.stdin_path,
+    stdin_path = stdin_path,
     stdout_path = stdout_path,
     stderr_path = opts.combine and stdout_path or stderr_path,
   }
@@ -154,13 +165,29 @@ function M.spawn(argv, opts)
   }
 end
 
-function M.read_output(job)
-  local out = util.read_file_tail(job.stdout_path, OUTPUT_LIMIT) or ""
-  local err = ""
-  if job.stderr_path and job.stderr_path ~= job.stdout_path then
-    err = util.read_file_tail(job.stderr_path, OUTPUT_LIMIT) or ""
+local function read_tail_info(path)
+  local limit = util.output_limit()
+  local data, size = util.read_file_tail(path, limit)
+  if data == nil then
+    return { data = "", size = 0, offset = 0, truncated = false }
   end
-  return out, err
+  size = tonumber(size) or #data
+  local offset = math.max(0, size - #data)
+  return {
+    data = data,
+    size = size,
+    offset = offset,
+    truncated = offset > 0,
+  }
+end
+
+function M.read_output(job)
+  local out_info = read_tail_info(job.stdout_path)
+  local err_info = { data = "", size = 0, offset = 0, truncated = false }
+  if job.stderr_path and job.stderr_path ~= job.stdout_path then
+    err_info = read_tail_info(job.stderr_path)
+  end
+  return out_info.data, err_info.data, out_info, err_info
 end
 
 function M.is_worker_pid(pid, dir)
@@ -259,7 +286,7 @@ function M.wait(job, timeout_ms, opts)
     end
     util.sleep(5)
   end
-  local out, err = M.read_output(job)
+  local out, err, out_info, err_info = M.read_output(job)
   local result = {
     pid = job.pid,
     done = job.done,
@@ -269,6 +296,8 @@ function M.wait(job, timeout_ms, opts)
     timed_out = timed_out,
     stdout = out,
     stderr = err,
+    stdout_info = out_info,
+    stderr_info = err_info,
     stdout_path = job.stdout_path,
     stderr_path = job.stderr_path,
     duration_ms = (job.finished_ms or util.now_ms()) - job.started_ms,

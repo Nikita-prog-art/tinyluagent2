@@ -83,4 +83,94 @@ return function(T)
     T.assert_contains(notification, "fast")
     T.assert_eq(next(agent.jobs), nil)
   end)
+
+  T.test("large foreground output keeps full file with path and offsets", function()
+    local old = os.getenv("AGENT_OUTPUT_LIMIT_BYTES")
+    util.setenv("AGENT_OUTPUT_LIMIT_BYTES", "100")
+    local ok, err = pcall(function()
+      local ws = T.tmp_dir("tools-big-foreground")
+      local agent = Agent.new({ workspace = ws, system_prompt = "test" })
+      local out = tools.sh(agent, {
+        command = "head -c 300 /dev/zero | tr '\\0' z",
+        wait_ms = 2000,
+      })
+      T.assert_contains(out, "output_truncated: true")
+      T.assert_contains(out, "stdout_offset: 300")
+      T.assert_contains(out, "stdout_returned_start: 200")
+      local path = out:match("stdout_path: ([^\n]+)")
+      T.assert_true(path ~= nil and util.file_exists(path), tostring(out))
+      local data = util.read_file(path)
+      T.assert_eq(#data, 300)
+      T.assert_eq(data:gsub("[^z]", ""):len(), 300)
+    end)
+    util.setenv("AGENT_OUTPUT_LIMIT_BYTES", old)
+    if not ok then error(err, 0) end
+  end)
+
+  T.test("large background notification keeps full file with path and offsets", function()
+    local old = os.getenv("AGENT_OUTPUT_LIMIT_BYTES")
+    util.setenv("AGENT_OUTPUT_LIMIT_BYTES", "100")
+    local ok, err = pcall(function()
+      local ws = T.tmp_dir("tools-big-background")
+      local agent = Agent.new({ workspace = ws, system_prompt = "test" })
+      local msg = tools.sh(agent, {
+        command = "head -c 300 /dev/zero | tr '\\0' z",
+        run_in_background = true,
+      })
+      T.assert_contains(msg, "stdout:")
+      local notification
+      T.assert_true(T.wait_until(function()
+        local n = tools.poll_jobs(agent)
+        if #n > 0 then notification = n[1]; return true end
+        return false
+      end, 3000, 20), "background job did not notify")
+      T.assert_contains(notification, "output_truncated: true")
+      T.assert_contains(notification, "stdout_offset: 300")
+      T.assert_contains(notification, "stdout_returned_start: 200")
+      local path = notification:match("stdout_path: ([^\n]+)")
+      T.assert_true(path ~= nil and util.file_exists(path), tostring(notification))
+      T.assert_eq(#(util.read_file(path) or ""), 300)
+      agent:shutdown()
+    end)
+    util.setenv("AGENT_OUTPUT_LIMIT_BYTES", old)
+    if not ok then error(err, 0) end
+  end)
+
+  T.test("running_jobs ignores jobs skipped after a background wait timeout", function()
+    local ws = T.tmp_dir("tools-skip-running")
+    local agent = Agent.new({ workspace = ws, system_prompt = "test" })
+    tools.sh(agent, { command = "sleep 2", run_in_background = true })
+    T.assert_true(tools.has_pending_jobs(agent))
+    tools.mark_pending_jobs_skipped(agent)
+    T.assert_true(not tools.has_pending_jobs(agent))
+    T.assert_eq(tools.running_jobs(agent), 0)
+    agent:shutdown()
+  end)
+
+  T.test("moved-to-background notification reports offset to new data", function()
+    local old = os.getenv("AGENT_OUTPUT_LIMIT_BYTES")
+    util.setenv("AGENT_OUTPUT_LIMIT_BYTES", "100")
+    local ok, err = pcall(function()
+      local ws = T.tmp_dir("tools-offset-new-data")
+      local agent = Agent.new({ workspace = ws, system_prompt = "test" })
+      local initial = tools.sh(agent, {
+        command = "printf " .. string.rep("a", 150) .. "; sleep 0.5; printf " .. string.rep("b", 150),
+        wait_ms = 200,
+      })
+      T.assert_contains(initial, "moved to background")
+      T.assert_contains(initial, "output_truncated: true")
+      T.assert_contains(initial, "stdout_offset: 150")
+      local notification
+      T.assert_true(T.wait_until(function()
+        local n = tools.poll_jobs(agent)
+        if #n > 0 then notification = n[1]; return true end
+        return false
+      end, 3000, 20), "background job did not notify")
+      T.assert_contains(notification, "stdout_offset: 300")
+      T.assert_contains(notification, "stdout_returned_start: 200")
+      T.assert_contains(notification, "stdout_new_data_offset: 150")
+    end)
+    util.setenv("AGENT_OUTPUT_LIMIT_BYTES", old)
+    if not ok then error(err, 0) end
+  end)
 end

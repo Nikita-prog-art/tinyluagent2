@@ -56,6 +56,13 @@ return function(T)
     T.assert_true(not ok3)
   end)
 
+  T.test("rejects overflow numbers while decoding", function()
+    for _, bad in ipairs({ "1e999", "-1e999", "1e309" }) do
+      local ok = pcall(json.decode, bad)
+      T.assert_true(not ok, "should reject non-finite JSON number: " .. bad)
+    end
+  end)
+
   T.test("is_array distinguishes arrays", function()
     T.assert_true(json.is_array({ 1, 2 }))
     T.assert_true(json.is_array(json.array({})))

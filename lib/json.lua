@@ -262,6 +262,7 @@ function M.loads(str)
     end
     local n = tonumber(str:sub(start, pos - 1))
     if not n then fail("bad number") end
+    if n ~= n or n == math.huge or n == -math.huge then fail("non-finite number") end
     return n
   end
 

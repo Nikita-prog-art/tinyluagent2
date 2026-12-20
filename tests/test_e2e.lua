@@ -346,6 +346,21 @@ return function(T)
     end)
   end)
 
+  T.test("waiting for background jobs on the last LLM iteration gets an extra call", function()
+    T.with_server("tests/fixtures/sh_background.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-sh-bg-maxiter")
+      local r = T.run_agent({ "--max-iterations", "2", "-p", "run in background" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 6000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_eq(trim(r.stdout), "BG_OK")
+      T.assert_eq(#T.read_log(server.log), 3)
+    end)
+  end)
+
   T.test("one-shot waits for background sh job notifications", function()
     T.with_server("tests/fixtures/sh_background.lua", {}, function(server)
       local ws = T.tmp_dir("e2e-sh-bg")
@@ -420,6 +435,37 @@ return function(T)
       T.assert_contains(res.stdout, "HANDOFF_BODY_123")
       local current = util.read_file(util.join(ws, ".agent/session.json")) or ""
       T.assert_true(not current:find("write handoff and switch", 1, true))
+    end)
+  end)
+
+  T.test("handoff on the last LLM iteration gets an extra call", function()
+    T.with_server("tests/fixtures/handoff.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-handoff-maxiter")
+      local r = T.run_agent({ "--max-iterations", "1", "-p", "write handoff and switch" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 6000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_eq(trim(r.stdout), "HANDOFF_OK")
+      T.assert_eq(#T.read_log(server.log), 2)
+    end)
+  end)
+
+  T.test("tool handoff persists the new history before the next LLM call fails", function()
+    T.with_server("tests/fixtures/handoff_tool_fail.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-handoff-persist")
+      local r = T.run_agent({ "--llm-retries", "0", "-p", "switch now" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 6000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_true(r.exit_code ~= 0)
+      local current = util.read_file(util.join(ws, ".agent/session.json")) or ""
+      T.assert_contains(current, "PERSISTED_HANDOFF")
+      T.assert_true(not current:find("switch now", 1, true))
     end)
   end)
 

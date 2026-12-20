@@ -246,6 +246,19 @@ local function write_response(conn, resp)
     out[#out + 1] = "0\r\n\r\n"
     local head = { string.format("HTTP/1.1 %d OK", status) }
     for k, v in pairs(headers) do head[#head + 1] = k .. ": " .. v end
+    if resp.chunk_delay_ms then
+      local delay = tonumber(resp.chunk_delay_ms) or 0
+      local hok, herr = conn:write(table.concat(head, "\r\n") .. "\r\n\r\n")
+      if not hok then return nil, herr end
+      for _, chunk in ipairs(chunks) do
+        util.sleep(delay)
+        local cok, cerr = conn:write(string.format("%x\r\n%s\r\n", #chunk, chunk))
+        if not cok then return nil, cerr end
+      end
+      local tok, terr = conn:write("0\r\n\r\n")
+      if not tok then return nil, terr end
+      return table.concat(chunks)
+    end
     local payload = table.concat(head, "\r\n") .. "\r\n\r\n" .. table.concat(out)
     local ok, err = conn:write(payload)
     if not ok then return nil, err end

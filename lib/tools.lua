@@ -143,7 +143,7 @@ function M.definitions(agent)
   return defs
 end
 
-local function combine_output(result)
+local function combined_body(result)
   local out = result.stdout or ""
   local err = result.stderr or ""
   local body = out
@@ -151,7 +151,39 @@ local function combine_output(result)
     if body ~= "" and body:sub(-1) ~= "\n" then body = body .. "\n" end
     if out ~= "" then body = body .. "[stderr]\n" .. err else body = err end
   end
-  return util.truncate_tail(body, 200000)
+  return body
+end
+
+local function combine_output(result)
+  return util.truncate_tail(combined_body(result), util.output_limit())
+end
+
+local function output_meta_lines(result)
+  local limit = util.output_limit()
+  local raw = combined_body(result)
+  local out_info = result.stdout_info or {}
+  local err_info = result.stderr_info or {}
+  local out_size = tonumber(out_info.size) or #(result.stdout or "")
+  local err_size = tonumber(err_info.size) or #(result.stderr or "")
+  local out_offset = tonumber(out_info.offset) or 0
+  local err_offset = tonumber(err_info.offset) or 0
+  local truncated = out_info.truncated == true or err_info.truncated == true or #raw > limit
+  if not truncated then return {} end
+  local lines = { "output_truncated: true" }
+  local function add_stream(label, path, size, offset, info)
+    if path and (size > 0 or info.truncated == true) then
+      lines[#lines + 1] = label .. "_path: " .. path
+      lines[#lines + 1] = string.format("%s_offset: %d", label, size)
+      lines[#lines + 1] = string.format("%s_returned_start: %d", label, offset)
+    end
+  end
+  if result.stdout_path then
+    add_stream("stdout", result.stdout_path, out_size, out_offset, out_info)
+  end
+  if result.stderr_path and result.stderr_path ~= result.stdout_path then
+    add_stream("stderr", result.stderr_path, err_size, err_offset, err_info)
+  end
+  return lines
 end
 
 local function status_line(result)
@@ -180,6 +212,8 @@ local function job_info(agent, rec, result, extra)
   t[#t + 1] = "stdout: " .. rec.job.stdout_path
   t[#t + 1] = "stderr: " .. rec.job.stderr_path
   if result then
+    if result.stdout_info then rec.received_stdout = result.stdout_info.size end
+    if result.stderr_info then rec.received_stderr = result.stderr_info.size end
     t[#t + 1] = "status: " .. status_line(result)
     if result.duration_ms then
       t[#t + 1] = "elapsed: " .. util.format_duration(result.duration_ms)
@@ -189,6 +223,8 @@ local function job_info(agent, rec, result, extra)
       t[#t + 1] = "output:"
       t[#t + 1] = body
     end
+    local meta = output_meta_lines(result)
+    for _, line in ipairs(meta) do t[#t + 1] = line end
   end
   return table.concat(t, "\n")
 end
@@ -243,12 +279,16 @@ function M.sh(agent, args)
 
   local result = proc.wait(job, wait_ms, { kill_on_timeout = false, keep_files = true })
   if result.done then
+    local meta = output_meta_lines(result)
     os.remove(script)
-    os.remove(stdout_path)
-    os.remove(stderr_path)
+    if #meta == 0 then
+      os.remove(stdout_path)
+      os.remove(stderr_path)
+    end
     local pieces = {}
     local body = combine_output(result)
     if body ~= "" then pieces[#pieces + 1] = body end
+    for _, line in ipairs(meta) do pieces[#pieces + 1] = line end
     pieces[#pieces + 1] = status_line(result)
     return table.concat(pieces, "\n")
   end
@@ -271,6 +311,8 @@ function M.poll_jobs(agent)
       local done = proc.check(rec.job)
       if done then
         local result = proc.wait(rec.job, 1, { kill_on_timeout = false, keep_files = true })
+        result.previous_stdout_offset = rec.received_stdout
+        result.previous_stderr_offset = rec.received_stderr
         rec.notified = true
         rec.result = result
         os.remove(rec.script)
@@ -298,7 +340,7 @@ end
 function M.running_jobs(agent)
   local n = 0
   for _, rec in pairs(agent.jobs) do
-    if not rec.notified and not proc.check(rec.job) then n = n + 1 end
+    if not rec.notified and not rec.wait_skipped and not proc.check(rec.job) then n = n + 1 end
   end
   return n
 end
