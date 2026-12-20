@@ -150,6 +150,21 @@ function M.is_dir(path)
   return true
 end
 
+function M.is_file(path)
+  if not path or path == "" then return false end
+  local d = C.opendir(path)
+  if d ~= nil then
+    C.closedir(d)
+    return false
+  end
+  local f = io.open(path, "rb")
+  if f then
+    f:close()
+    return true
+  end
+  return false
+end
+
 function M.list_dir(path)
   local d = C.opendir(path)
   if d == nil then return nil, ffi.string(C.strerror(ffi.errno())) end
@@ -366,8 +381,12 @@ function M.read_file_tail(path, max_bytes)
   end
   local start = 0
   if size > max_bytes then start = size - max_bytes end
+  local want = size - start
   f:seek("set", start)
-  local data = f:read("*a") or ""
+  local data = ""
+  if want > 0 then
+    data = f:read(want) or ""
+  end
   f:close()
   return data, size, start > 0
 end

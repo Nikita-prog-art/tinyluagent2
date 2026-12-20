@@ -107,6 +107,17 @@ local function parse_args(argv)
     i = i + 1
     return v
   end
+  local function int_option(flag, raw, min)
+    local n = tonumber(raw)
+    if not n or n ~= math.floor(n) or n < min then
+      if min == 1 then
+        die(flag .. " must be a positive integer")
+      else
+        die(flag .. " must be a non-negative integer")
+      end
+    end
+    return n
+  end
   while i <= #argv do
     local a = argv[i]
     if a == "-h" or a == "--help" then
@@ -132,21 +143,17 @@ local function parse_args(argv)
     elseif a:match("^%-%-api%-key=") then
       opts.api_key = a:sub(#"--api-key=" + 1)
     elseif a == "--llm-timeout-ms" then
-      opts.llm_timeout_ms = tonumber(need(a))
-      if not opts.llm_timeout_ms then die("--llm-timeout-ms must be a number") end
+      opts.llm_timeout_ms = int_option("--llm-timeout-ms", need(a), 1)
     elseif a == "--llm-retries" then
-      opts.llm_retries = tonumber(need(a))
-      if not opts.llm_retries then die("--llm-retries must be a number") end
+      opts.llm_retries = int_option("--llm-retries", need(a), 0)
     elseif a == "--llm-retry-delay-ms" then
-      opts.llm_retry_delay_ms = tonumber(need(a))
-      if not opts.llm_retry_delay_ms then die("--llm-retry-delay-ms must be a number") end
+      opts.llm_retry_delay_ms = int_option("--llm-retry-delay-ms", need(a), 0)
     elseif a == "--stream" then
       opts.stream = true
     elseif a == "--no-stream" then
       opts.stream = false
     elseif a == "--max-iterations" then
-      opts.max_iterations = tonumber(need(a))
-      if not opts.max_iterations then die("--max-iterations must be a number") end
+      opts.max_iterations = int_option("--max-iterations", need(a), 1)
     elseif a == "--enable-subagents" then
       opts.enable_subagents = true
     elseif a == "--integrations" then
@@ -165,11 +172,10 @@ local function parse_args(argv)
       opts.cwd = need(a)
     elseif a == "--system-prompt" then
       opts.system_prompt = need(a)
+      opts.system_file = nil
     elseif a == "--system-file" then
-      local f = need(a)
-      local data, err = util.read_file(f)
-      if not data then die("cannot read --system-file: " .. tostring(err)) end
-      opts.system_prompt = data
+      opts.system_file = need(a)
+      opts.system_prompt = nil
     elseif a == "--main-agent-load" then
       add_main_agent_load(need(a), a)
     elseif a:match("^%-%-main%-agent%-load=") then
@@ -179,14 +185,11 @@ local function parse_args(argv)
     elseif a == "--no-resume" then
       opts.resume = false
     elseif a == "--background-wait-ms" then
-      opts.background_wait_ms = tonumber(need(a))
-      if not opts.background_wait_ms then die("--background-wait-ms must be a number") end
+      opts.background_wait_ms = int_option("--background-wait-ms", need(a), 1)
     elseif a == "--subagent-wait-ms" then
-      opts.subagent_wait_ms = tonumber(need(a))
-      if not opts.subagent_wait_ms then die("--subagent-wait-ms must be a number") end
+      opts.subagent_wait_ms = int_option("--subagent-wait-ms", need(a), 1)
     elseif a == "--subagent-idle-ms" then
-      opts.subagent_idle_ms = tonumber(need(a))
-      if not opts.subagent_idle_ms then die("--subagent-idle-ms must be a number") end
+      opts.subagent_idle_ms = int_option("--subagent-idle-ms", need(a), 1)
     elseif a == "--log-level" then
       opts.log_level = need(a)
     elseif a == "--log-file" then
@@ -239,6 +242,17 @@ for _, raw in ipairs(opts.main_agent_load or {}) do
     die("cannot read --main-agent-load file '" .. raw .. "': " .. tostring(rerr))
   end
   main_load_files[#main_load_files + 1] = path
+end
+if opts.system_file then
+  local raw = opts.system_file
+  if raw == "" then die("--system-file requires a file path") end
+  local path = util.resolve_path(raw, workspace)
+  local data, rerr = util.read_file(path)
+  if not data then
+    die("cannot read --system-file file '" .. raw .. "': " .. tostring(rerr))
+  end
+  opts.system_prompt = data
+  opts.system_file = nil
 end
 if opts.log_level then util.set_log_level(opts.log_level) end
 if opts.log_file then
@@ -295,26 +309,42 @@ else
 end
 
 local defaults = llm.defaults()
+local function checked_int(value, name, min)
+  local n = tonumber(value)
+  if not n or n ~= math.floor(n) or n < min then
+    if min == 1 then die(name .. " must be a positive integer") end
+    die(name .. " must be a non-negative integer")
+  end
+  return n
+end
 local llm_config = {
   base_url = opts.base_url or defaults.base_url,
   api_key = opts.api_key or defaults.api_key,
   model = opts.model or defaults.model,
-  timeout_ms = opts.llm_timeout_ms or defaults.timeout_ms,
+  timeout_ms = checked_int(opts.llm_timeout_ms or defaults.timeout_ms, "LLM timeout", 1),
   max_tokens = defaults.max_tokens,
   stream = opts.stream,
-  retries = opts.llm_retries or defaults.retries,
-  retry_delay_ms = opts.llm_retry_delay_ms or defaults.retry_delay_ms,
+  retries = checked_int(opts.llm_retries or defaults.retries, "LLM retries", 0),
+  retry_delay_ms = checked_int(opts.llm_retry_delay_ms or defaults.retry_delay_ms, "LLM retry delay", 0),
   session_id = (saved_session and type(saved_session.session_id) == "string"
     and saved_session.session_id ~= "" and saved_session.session_id)
     or util.unique_id("main_"),
 }
 if llm_config.stream == nil then llm_config.stream = defaults.stream end
 local agent_config = {
-  background_wait_ms = opts.background_wait_ms or tonumber(util.getenv("AGENT_BACKGROUND_WAIT_MS", "60000")),
-  subagent_wait_ms = opts.subagent_wait_ms or tonumber(util.getenv("AGENT_SUBAGENT_WAIT_MS", "600000")),
-  subagent_idle_ms = opts.subagent_idle_ms or tonumber(util.getenv("AGENT_SUBAGENT_IDLE_MS", "120000")),
+  background_wait_ms = checked_int(
+    opts.background_wait_ms or util.getenv("AGENT_BACKGROUND_WAIT_MS", "60000"),
+    "--background-wait-ms", 1),
+  subagent_wait_ms = checked_int(
+    opts.subagent_wait_ms or util.getenv("AGENT_SUBAGENT_WAIT_MS", "600000"),
+    "--subagent-wait-ms", 1),
+  subagent_idle_ms = checked_int(
+    opts.subagent_idle_ms or util.getenv("AGENT_SUBAGENT_IDLE_MS", "120000"),
+    "--subagent-idle-ms", 1),
 }
-local max_iterations = opts.max_iterations or tonumber(util.getenv("AGENT_MAX_ITERATIONS", "100")) or 100
+local max_iterations = checked_int(
+  opts.max_iterations or util.getenv("AGENT_MAX_ITERATIONS", "100"),
+  "--max-iterations", 1)
 
 local subagent_manager
 if opts.enable_subagents then
@@ -400,7 +430,18 @@ local function detect_stream_mode()
   else
     io.stdout:flush()
     local pos = tonumber(C.lseek(1, 0, 1))
-    if pos and pos >= 0 then stream_mode = "file" else stream_mode = "buffer" end
+    if pos and pos >= 0 then
+      local flags = tonumber(C.fcntl(1, 3, 0)) -- F_GETFL
+      if flags and bit.band(flags, 1024) ~= 0 then
+        -- O_APPEND: a partial file rollback with ftruncate could erase old
+        -- log content and concurrent writes. Buffer each attempt instead.
+        stream_mode = "buffer"
+      else
+        stream_mode = "file"
+      end
+    else
+      stream_mode = "buffer"
+    end
   end
   return stream_mode
 end

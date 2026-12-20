@@ -61,7 +61,23 @@ local function redirect_child(argv, opts)
   if out_fd > 2 then C.close(out_fd) end
   if err_fd ~= out_fd and err_fd > 2 then C.close(err_fd) end
   -- Do not leak parent descriptors (locks, sockets, logs) across exec.
-  for fd = 3, 1023 do C.close(fd) end
+  local closed_via_proc = false
+  local dirp = C.opendir("/proc/self/fd")
+  if dirp ~= nil then
+    local fds = {}
+    while true do
+      local ent = C.readdir(dirp)
+      if ent == nil then break end
+      local n = tonumber(ffi.string(ent.d_name))
+      if n and n > 2 then fds[#fds + 1] = n end
+    end
+    C.closedir(dirp)
+    for _, fd in ipairs(fds) do C.close(fd) end
+    closed_via_proc = true
+  end
+  if not closed_via_proc then
+    for fd = 3, 1023 do C.close(fd) end
+  end
   if opts.cwd then
     if C.chdir(opts.cwd) ~= 0 then
       local e = ffi.errno()
@@ -150,6 +166,11 @@ function M.spawn(argv, opts)
       C.write(2, msg, #msg)
     end
     C._exit(127)
+  end
+  if child_opts.new_pgroup then
+    -- Also set the group in the parent to close the race where an immediate
+    -- timeout kills -pid before the child has executed setpgid(0, 0).
+    C.setpgid(pid, pid)
   end
 
   return {

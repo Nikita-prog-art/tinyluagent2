@@ -62,6 +62,25 @@ return function(T)
     T.assert_true(manager.subs[id].pending[1] == nil)
   end)
 
+  T.test("worker archives corrupt history and starts fresh", function()
+    local root = T.tmp_dir("subagent-worker-history-root")
+    local ws = T.tmp_dir("subagent-worker-history-ws")
+    local id = "sa_worker_history"
+    local dir = write_fake_sub(root, id, "main_worker_history", ws)
+    local bad = "{not valid json"
+    assert(util.write_file(util.join(dir, "history.json"), bad))
+    assert(util.write_file(util.join(dir, "inbox/000001.json"), "123"))
+    local rc = Manager.worker_main(dir)
+    T.assert_eq(rc, 0)
+    local backup_name
+    for _, name in ipairs(util.list_dir(dir) or {}) do
+      if name:match("^history%.json%.corrupt%-") then backup_name = name end
+    end
+    T.assert_true(backup_name ~= nil, "corrupt history was not archived")
+    T.assert_eq(util.read_file(util.join(dir, backup_name)), bad)
+    T.assert_true(not util.file_exists(util.join(dir, "history.json")))
+  end)
+
   T.test("worker turns a corrupt inbox JSON file into an error response", function()
     local root = T.tmp_dir("subagent-worker-corrupt-root")
     local ws = T.tmp_dir("subagent-worker-corrupt-ws")

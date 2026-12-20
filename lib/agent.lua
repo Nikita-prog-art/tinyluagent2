@@ -58,8 +58,18 @@ function Agent.new(opts)
   return self
 end
 
+function Agent:_history_changed()
+  if self.on_history_change then
+    local ok, err = pcall(self.on_history_change)
+    if not ok then
+      util.warn("history change callback failed: %s", tostring(err))
+    end
+  end
+end
+
 function Agent:add_user(content)
   self.messages[#self.messages + 1] = { role = "user", content = util.sanitize_utf8(tostring(content)) }
+  self:_history_changed()
 end
 
 function Agent:tool_definitions()
@@ -276,6 +286,7 @@ function Agent:absorb_notifications()
       count = count + 1
     end
   end
+  if count > 0 then self:_history_changed() end
   local can_ack = true
   if count > 0 and self.on_notifications_pending then
     local ok, err = self.on_notifications_pending()
@@ -307,6 +318,7 @@ function Agent:_maybe_notify_handoff(usage)
       "[Context usage reached %d total tokens (threshold %d). It is time to start preparing for handoff.]",
       math.floor(total), threshold),
   }
+  self:_history_changed()
   util.info("handoff notification at %d total tokens", math.floor(total))
   return true
 end
@@ -380,6 +392,7 @@ function Agent:run_until_final(opts)
     if not resp then return nil, err end
     local msg = resp.message
     self.messages[#self.messages + 1] = msg
+    self:_history_changed()
     if opts.on_llm_response then opts.on_llm_response(resp) end
     util.debug("LLM response iteration %d: %d tool call(s), %d bytes", iter,
       msg.tool_calls and #msg.tool_calls or 0, #(msg.content or ""))
@@ -417,6 +430,7 @@ function Agent:run_until_final(opts)
           tool_call_id = tc.id,
           content = util.sanitize_utf8(tostring(result)),
         }
+        self:_history_changed()
       end
       if self.handoff_pending then
         local hpath = self.handoff_pending
@@ -430,6 +444,7 @@ function Agent:run_until_final(opts)
             role = "user",
             content = "[Handoff failed: " .. tostring(herr) .. "]",
           }
+          self:_history_changed()
         end
       end
       if opts.after_tool_calls then
@@ -441,6 +456,7 @@ function Agent:run_until_final(opts)
                 role = "user",
                 content = util.sanitize_utf8(tostring(text)),
               }
+              self:_history_changed()
             end
           end
         end
@@ -460,6 +476,7 @@ function Agent:run_until_final(opts)
             role = "user",
             content = string.format("[Background jobs are still running after %dms; not waiting further.]", timeout),
           }
+          self:_history_changed()
           tools.mark_pending_jobs_skipped(self)
         end
         self:absorb_notifications()
@@ -473,6 +490,7 @@ function Agent:run_until_final(opts)
             role = "user",
             content = "[Waiting for subagents failed: " .. tostring(werr) .. "]",
           }
+          self:_history_changed()
           self.subagents:mark_pending_skipped()
         end
         self:absorb_notifications()

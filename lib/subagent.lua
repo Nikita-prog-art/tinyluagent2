@@ -5,6 +5,7 @@ local json = require("lib.json")
 local llm = require("lib.llm")
 local proc = require("lib.proc")
 local prompts = require("lib.prompts")
+local session = require("lib.session")
 local util = require("lib.util")
 
 local Manager = {}
@@ -37,7 +38,7 @@ local function read_worker_pid(dir)
 end
 
 local function write_worker_pid(dir, pid)
-  local ok, err = util.write_file(worker_pid_path(dir), tostring(pid))
+  local ok, err = util.write_atomic(worker_pid_path(dir), tostring(pid))
   if not ok then util.warn("cannot write worker pid for %s: %s", tostring(dir), tostring(err)) end
   return ok
 end
@@ -198,11 +199,11 @@ function Manager:_recover()
             end
             util.unlock_file(lock)
           else
-            util.warn("cannot lock recovered subagent %s mailbox: %s", id, tostring(lock))
-            if not sub.external_worker_pid then
-              local job, werr = self:_start_worker(sub)
-              if not job then util.warn("cannot restart recovered subagent %s worker: %s", id, tostring(werr)) end
-            end
+            -- If the mailbox lock is held, another parent/worker is likely
+            -- already handling it. Starting a second worker here would risk
+            -- duplicate processing; leave the pending message for later.
+            util.warn("cannot lock recovered subagent %s mailbox: %s; not starting a duplicate worker",
+              id, tostring(lock))
           end
         end
       end
@@ -637,6 +638,104 @@ function Manager:shutdown()
   end
 end
 
+local function backup_corrupt_history(history_path)
+  local base = history_path .. ".corrupt-" .. util.now_ms()
+  local path = base
+  local n = 1
+  while util.file_exists(path) or util.is_dir(path) do
+    n = n + 1
+    path = base .. "-" .. tostring(n)
+  end
+  local renamed, err = os.rename(history_path, path)
+  if renamed then
+    return path
+  end
+  return nil, err
+end
+
+local function load_worker_history(history_path)
+  local existed = util.file_exists(history_path)
+  if not existed then
+    return {}, false, false, nil
+  end
+  local messages, err = util.read_json_file(history_path)
+  local valid = type(messages) == "table" and json.is_array(messages)
+    and session.validate_messages(messages, { allow_pending = true })
+  if not valid then
+    local reason = err or "invalid history schema"
+    local backup, berr = backup_corrupt_history(history_path)
+    if backup then
+      util.warn("subagent history %s is corrupt (%s); moved to %s",
+        history_path, tostring(reason), backup)
+    else
+      util.warn("subagent history %s is corrupt (%s); cannot move it: %s",
+        history_path, tostring(reason), tostring(berr))
+    end
+    return {}, true, true, reason
+  end
+  return messages, false, true, nil
+end
+
+local function normalize_active_seqs(seqs)
+  if type(seqs) ~= "table" or not json.is_array(seqs) or #seqs == 0 then return nil end
+  local out = {}
+  local seen = {}
+  for _, v in ipairs(seqs) do
+    local n = tonumber(v)
+    if not n or n < 1 or n ~= math.floor(n) or seen[n] then return nil end
+    seen[n] = true
+    out[#out + 1] = n
+  end
+  return out
+end
+
+local function repair_incomplete_tool_calls(messages)
+  local out = {}
+  local pending = nil
+  local changed = false
+  local function flush_pending()
+    if not pending then return end
+    for _, item in ipairs(pending) do
+      if not item.done then
+        out[#out + 1] = {
+          role = "tool",
+          tool_call_id = item.id,
+          content = "[Tool call interrupted before completion; not automatically re-executed after subagent restart.]",
+        }
+        changed = true
+      end
+    end
+    pending = nil
+  end
+  for _, msg in ipairs(messages) do
+    if msg.role == "tool" then
+      if pending then
+        for _, item in ipairs(pending) do
+          if item.id == msg.tool_call_id and not item.done then
+            item.done = true
+            break
+          end
+        end
+      end
+      out[#out + 1] = msg
+    else
+      if pending then flush_pending() end
+      out[#out + 1] = msg
+      if msg.role == "assistant" and type(msg.tool_calls) == "table" and #msg.tool_calls > 0 then
+        pending = {}
+        for _, tc in ipairs(msg.tool_calls) do
+          pending[#pending + 1] = { id = tc.id, done = false }
+        end
+      end
+    end
+  end
+  flush_pending()
+  if not changed then return false end
+  for i = 1, #messages do messages[i] = nil end
+  for i = 1, #out do messages[i] = out[i] end
+  return true
+end
+
 -- Worker entry point, invoked as: luajit agent.lua --subagent-worker <dir>
 function Manager.worker_main(dir)
   local config, cerr = util.read_json_file(util.join(dir, "config.json"))
@@ -655,10 +754,14 @@ function Manager.worker_main(dir)
   util.mkdir_p(util.join(dir, "responses"))
   local history_path = util.join(dir, "history.json")
   local state_path = util.join(dir, "worker_state.json")
-  local saved_state = util.read_json_file(state_path)
+  local saved_state, state_err = util.read_json_file(state_path)
+  if util.is_file(state_path) and type(saved_state) ~= "table" then
+    util.warn("cannot read subagent state %s: %s", state_path, tostring(state_err or "expected object"))
+    saved_state = nil
+  end
   local handoff_notified = type(saved_state) == "table" and saved_state.handoff_notified == true
-  local messages = util.read_json_file(history_path) or {}
-  if type(messages) ~= "table" then messages = {} end
+  local messages, history_corrupt, history_existed, history_err =
+    load_worker_history(history_path)
   local system = { role = "system", content = prompts.subagent(workspace, config.parent_id, config.parent_workspace) }
   if messages[1] and messages[1].role == "system" then
     messages[1] = system
@@ -690,21 +793,164 @@ function Manager.worker_main(dir)
     system_prompt = system.content,
     handoff_notified = handoff_notified,
   })
+  local active_turn = nil
   local function save_worker_state()
-    local ok, err = util.write_json_file(state_path, {
-      handoff_notified = agent.handoff_notified == true,
-    })
+    local state = { handoff_notified = agent.handoff_notified == true }
+    if active_turn then
+      state.active_turn = { seqs = active_turn.seqs }
+      if active_turn.pending_user then
+        state.active_turn.pending_user = active_turn.pending_user
+      end
+    end
+    local ok, err = util.write_json_file(state_path, state)
     if not ok then util.warn("cannot save subagent state: %s", tostring(err)) end
     return ok, err
   end
-  agent.on_after_handoff = function()
+  local function checkpoint_history()
     local ok, err = util.write_json_file(history_path, agent.messages)
-    if not ok then util.warn("cannot save subagent history after handoff: %s", tostring(err)) end
+    if not ok then util.warn("cannot save subagent history: %s", tostring(err)) end
+    return ok, err
+  end
+  agent.on_history_change = checkpoint_history
+  agent.on_after_handoff = function()
+    local ok, err = checkpoint_history()
     save_worker_state()
     return ok, err
   end
+  local function append_turn_user_message(text)
+    active_turn.pending_user = { after_index = #agent.messages, text = text }
+    save_worker_state()
+    agent:add_user(text)
+    active_turn.pending_user = nil
+    save_worker_state()
+  end
+  local function active_seq_set()
+    local set = {}
+    if active_turn then
+      for _, n in ipairs(active_turn.seqs) do set[n] = true end
+    end
+    return set
+  end
+  local function pump_inbox()
+    local consumed_set = active_seq_set()
+    local extras = {}
+    for _, name in ipairs(util.list_dir(util.join(dir, "inbox")) or {}) do
+      local n = tonumber(name:match("^(%d+)%.json$"))
+      if n and not consumed_set[n] and not util.file_exists(response_path(dir, n)) then
+        extras[#extras + 1] = n
+      end
+    end
+    table.sort(extras)
+    for _, n in ipairs(extras) do
+      local p_in = inbox_path(dir, n)
+      if util.file_exists(p_in) and not consumed_set[n] then
+        local extra, xerr = util.read_json_file(p_in)
+        if type(extra) ~= "table" or type(extra.text) ~= "string" then
+          util.warn("invalid subagent inbox %s: %s", p_in,
+            tostring(xerr or "expected object with text"))
+          break
+        end
+        active_turn.seqs[#active_turn.seqs + 1] = n
+        consumed_set[n] = true
+        append_turn_user_message(extra.text)
+      end
+    end
+    return nil
+  end
+  local function write_turn_responses(final, err)
+    if not active_turn then return true end
+    local all_ok = true
+    for _, seq in ipairs(active_turn.seqs) do
+      local path = response_path(dir, seq)
+      if not util.file_exists(path) then
+        local response
+        if final == nil then
+          response = { seq = seq, ok = false, error = err or "subagent failed" }
+        else
+          response = { seq = seq, ok = true, content = final }
+        end
+        local rok, rerr = util.write_json_file(path, response)
+        if not rok then
+          util.warn("cannot write subagent response %d: %s", seq, tostring(rerr))
+          all_ok = false
+        end
+      end
+    end
+    if all_ok then
+      active_turn = nil
+      save_worker_state()
+    end
+    return all_ok
+  end
+  local function recover_active_turn()
+    local raw = type(saved_state) == "table" and saved_state.active_turn or nil
+    if raw == nil then return true, false end
+    local seqs = type(raw) == "table" and normalize_active_seqs(raw.seqs) or nil
+    if not seqs then
+      util.warn("invalid active_turn in subagent state; ignoring it")
+      active_turn = nil
+      save_worker_state()
+      return true, false
+    end
+    local pending_user = nil
+    if type(raw.pending_user) == "table" then
+      local idx = tonumber(raw.pending_user.after_index)
+      local text = raw.pending_user.text
+      if idx and idx >= 0 and idx == math.floor(idx) and type(text) == "string" then
+        pending_user = { after_index = idx, text = text }
+      end
+    end
+    active_turn = { seqs = seqs, pending_user = pending_user }
+    if history_corrupt or not history_existed then
+      util.warn("cannot recover active subagent turn: history is missing or corrupt (%s)",
+        tostring(history_err or "missing history"))
+      local ok = write_turn_responses(nil, "subagent history is missing or corrupt; active turn aborted")
+      return ok, true
+    end
+    if active_turn.pending_user then
+      local pu = active_turn.pending_user
+      local idx = pu.after_index
+      if #agent.messages == idx then
+        agent:add_user(pu.text)
+        active_turn.pending_user = nil
+        save_worker_state()
+      elseif #agent.messages > idx and agent.messages[idx + 1]
+        and agent.messages[idx + 1].role == "user"
+        and agent.messages[idx + 1].content == pu.text then
+        active_turn.pending_user = nil
+        save_worker_state()
+      else
+        util.warn("subagent pending user message does not match history; dropping pending marker")
+        active_turn.pending_user = nil
+        save_worker_state()
+      end
+    end
+    if repair_incomplete_tool_calls(agent.messages) then
+      checkpoint_history()
+    end
+    local last = agent.messages[#agent.messages]
+    if last and last.role == "assistant"
+      and (not last.tool_calls or #last.tool_calls == 0) then
+      return write_turn_responses(last.content or "", nil), true
+    end
+    local final, err = agent:run_until_final({
+      wait_subagents = false,
+      wait_jobs = true,
+      after_tool_calls = pump_inbox,
+    })
+    checkpoint_history()
+    save_worker_state()
+    return write_turn_responses(final, err), true
+  end
+  local recovered_active, recovered_processed = recover_active_turn()
+  if not recovered_active then
+    pcall(function() agent:shutdown(true) end)
+    cleanup_worker_pid()
+    return 1
+  end
   local idle_ms = tonumber(config.idle_ms) or 120000
   local last_activity = util.now_ms()
+  if recovered_processed then last_activity = util.now_ms() end
   local poll_ms = tonumber(os.getenv("AGENT_SUBAGENT_POLL_MS") or "50") or 50
   local exit_code = 0
 
@@ -751,56 +997,17 @@ function Manager.worker_main(dir)
             processed = true
           end
         else
-          local text = msg.text
-          local consumed = { seq }
-          local consumed_set = { [seq] = true }
-          local function pump_inbox()
-            local texts = {}
-            local extras = {}
-            for _, name in ipairs(util.list_dir(util.join(dir, "inbox")) or {}) do
-              local n = tonumber(name:match("^(%d+)%.json$"))
-              if n and not consumed_set[n] and not util.file_exists(response_path(dir, n)) then
-                extras[#extras + 1] = n
-              end
-            end
-            table.sort(extras)
-            for _, n in ipairs(extras) do
-              local p_in = inbox_path(dir, n)
-              if util.file_exists(p_in) and not consumed_set[n] then
-                local extra, xerr = util.read_json_file(p_in)
-                if type(extra) ~= "table" or type(extra.text) ~= "string" then
-                  util.warn("invalid subagent inbox %s: %s", p_in,
-                    tostring(xerr or "expected object with text"))
-                  break
-                end
-                consumed[#consumed + 1] = n
-                consumed_set[n] = true
-                texts[#texts + 1] = extra.text
-              end
-            end
-            return texts
-          end
-          agent:add_user(text)
+          active_turn = { seqs = { seq } }
+          append_turn_user_message(msg.text)
           local final, err = agent:run_until_final({
             wait_subagents = false,
             wait_jobs = true,
             after_tool_calls = pump_inbox,
           })
-          local hok, herr = util.write_json_file(history_path, agent.messages)
-          if not hok then util.warn("cannot save subagent history: %s", tostring(herr)) end
+          checkpoint_history()
           save_worker_state()
-          for _, consumed_seq in ipairs(consumed) do
-            local response
-            if final == nil then
-              response = { seq = consumed_seq, ok = false, error = err or "subagent failed" }
-            else
-              response = { seq = consumed_seq, ok = true, content = final }
-            end
-            local rok, rerr = util.write_json_file(response_path(dir, consumed_seq), response)
-            if not rok then
-              util.warn("cannot write subagent response %d: %s", consumed_seq, tostring(rerr))
-              fatal = true
-            end
+          if not write_turn_responses(final, err) then
+            fatal = true
           end
           processed = true
           if fatal then

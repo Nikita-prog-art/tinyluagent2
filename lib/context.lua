@@ -18,7 +18,7 @@ end
 function M.build_system_prompt(base, workspace, load_files)
   local entries = {}
   local agents_path = util.join(workspace, "AGENTS.md")
-  if util.file_exists(agents_path) then
+  if util.is_file(agents_path) then
     local data, err = util.read_file(agents_path)
     if not data then
       util.warn("cannot read %s: %s", agents_path, tostring(err))

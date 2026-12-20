@@ -118,6 +118,29 @@ return {
     T.assert_eq(table.concat(events, ","), "top-1,init-1,stop-1,top-2,init-2,stop-2")
   end)
 
+  T.test("loads integration from a directory with integration.lua or init.lua", function()
+    local ws = T.tmp_dir("integrations-directory")
+    local manager = IntegrationManager.new({
+      workspace = ws,
+      state_dir = util.join(ws, ".agent/integrations"),
+    })
+    local source = assert(util.read_file(util.join(T.root, "tests/fixtures/test_integration.lua")))
+    local dir1 = util.join(ws, "dir-integration")
+    local dir2 = util.join(ws, "dir-init")
+    assert(util.mkdir_p(dir1))
+    assert(util.mkdir_p(dir2))
+    assert(util.write_file(util.join(dir1, "integration.lua"), source))
+    assert(util.write_file(util.join(dir2, "init.lua"), source))
+    local entry, err = manager:load_path(dir1)
+    T.assert_true(entry ~= nil, err)
+    T.assert_eq(manager:call_tool("test", "echo", { text = "ping" }), "ping:ok")
+    manager:stop_all()
+    local entry2, err2 = manager:load_path(dir2)
+    T.assert_true(entry2 ~= nil, err2)
+    T.assert_eq(manager:call_tool("test", "echo", { text = "ping" }), "ping:ok")
+    manager:stop_all()
+  end)
+
   T.test("integration returning false, err becomes a tool error", function()
     local ws = T.tmp_dir("integrations-false-error")
     local manager = IntegrationManager.new({

@@ -103,6 +103,21 @@ return function(T)
     end)
   end)
 
+  T.test("rejects duplicate tool_call ids and non-array tool_calls", function()
+    T.with_server("tests/fixtures/llm_bad_tool_calls.lua", {}, function(server)
+      local r1, err1 = llm.chat(config(server), {
+        { role = "user", content = "duplicate" },
+      }, nil, {})
+      T.assert_true(r1 == nil)
+      T.assert_contains(err1, "duplicate tool_call id")
+      local r2, err2 = llm.chat(config(server), {
+        { role = "user", content = "object" },
+      }, nil, {})
+      T.assert_true(r2 == nil)
+      T.assert_contains(err2, "non-empty array")
+    end)
+  end)
+
   T.test("partial SSE stream is retried without duplicate deltas", function()
     T.with_server("tests/fixtures/llm_sse_interrupted.lua", {}, function(server)
       local deltas = {}

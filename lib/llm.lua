@@ -37,7 +37,10 @@ local function transport_retryable(err)
     "invalid URL", "unsupported URL", "missing host in URL", "invalid port in URL",
     "newline in URL", "http method must", "certificate verification failed",
     "TLS handshake failed", "cannot enable TLS", "header names and values",
-    "invalid character in header",
+    "invalid character in header", "cannot load libcrypto", "cannot load libssl",
+    "cannot load default CA certificates", "OpenSSL libraries are unavailable",
+    "SSL_CTX_new failed", "TLS_client_method failed", "SSL_new failed",
+    "SSL_set_fd failed", "response too large",
   }) do
     if msg:find(needle, 1, true) then return false end
   end
@@ -63,12 +66,19 @@ local function normalize_message(msg)
   end
   local tcs = msg.tool_calls
   if tcs and tcs ~= json.null then
-    if type(tcs) ~= "table" then return nil, "LLM message.tool_calls is not an array" end
+    if type(tcs) ~= "table" or not json.is_array(tcs) or #tcs == 0 then
+      return nil, "LLM message.tool_calls must be a non-empty array"
+    end
     local normalized = {}
+    local seen_ids = {}
     for i, tc in ipairs(tcs) do
-      if type(tc) ~= "table" then return nil, "invalid tool_call entry" end
+      if type(tc) ~= "table" or json.is_array(tc) then
+        return nil, "invalid tool_call entry"
+      end
       local fn = tc["function"]
-      if type(fn) ~= "table" then return nil, "tool_call has no function" end
+      if type(fn) ~= "table" or json.is_array(fn) then
+        return nil, "tool_call has no function"
+      end
       local name = fn.name
       if type(name) ~= "string" or name == "" then return nil, "tool_call has no name" end
       local args = fn.arguments
@@ -79,8 +89,30 @@ local function normalize_message(msg)
       elseif type(args) ~= "string" then
         return nil, "tool_call arguments is not a string"
       end
+      local provided_id = tc.id
+      if provided_id ~= nil and provided_id ~= json.null then
+        if type(provided_id) ~= "string" or provided_id == "" then
+          return nil, "tool_call id must be a non-empty string"
+        end
+      else
+        provided_id = nil
+      end
+      local id = provided_id
+      if id then
+        if seen_ids[id] then
+          return nil, "LLM response has duplicate tool_call id: " .. id
+        end
+      else
+        id = "call_" .. tostring(i)
+        local suffix = 1
+        while seen_ids[id] do
+          suffix = suffix + 1
+          id = "call_" .. tostring(i) .. "_" .. tostring(suffix)
+        end
+      end
+      seen_ids[id] = true
       normalized[#normalized + 1] = {
-        id = type(tc.id) == "string" and tc.id ~= "" and tc.id or ("call_" .. tostring(i)),
+        id = id,
         type = "function",
         ["function"] = { name = name, arguments = args },
       }

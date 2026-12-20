@@ -101,6 +101,73 @@ return function(T)
     end)
   end)
 
+  T.test("partial SSE failure with >> preserves existing log content", function()
+    T.with_server("tests/fixtures/llm_sse_interrupted.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-sse-interrupted-append")
+      local logfile = util.join(ws, "out.log")
+      assert(util.write_file(logfile, "OLD_LOG\n"))
+      local cmd = string.format(
+        "%s %s --llm-retries 1 --llm-retry-delay-ms 1 --cwd %s -p hi >> %s",
+        util.shell_quote(T.interp),
+        util.shell_quote(T.agent_script),
+        util.shell_quote(ws),
+        util.shell_quote(logfile)
+      )
+      local r = T.run_shell(cmd, {
+        env = T.agent_env(server),
+        timeout_ms = 6000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      local content = util.read_file(logfile) or ""
+      T.assert_contains(content, "OLD_LOG")
+      T.assert_contains(content, "FINAL")
+      T.assert_true(not content:find("PARTIAL", 1, true), "partial output leaked: " .. content)
+      T.assert_eq(#T.read_log(server.log), 2)
+    end)
+  end)
+
+  T.test("numeric options reject non-positive and fractional values", function()
+    local ws = T.tmp_dir("e2e-invalid-numbers")
+    local cases = {
+      { "--llm-timeout-ms", "0" },
+      { "--llm-timeout-ms", "-1" },
+      { "--llm-timeout-ms", "1.5" },
+      { "--llm-retries", "-1" },
+      { "--llm-retries", "1.5" },
+      { "--llm-retry-delay-ms", "-1" },
+      { "--max-iterations", "0" },
+      { "--max-iterations", "1.5" },
+      { "--background-wait-ms", "0" },
+      { "--subagent-wait-ms", "-5" },
+      { "--subagent-idle-ms", "0" },
+    }
+    for _, case in ipairs(cases) do
+      local r = T.run_agent({ case[1], case[2], "-p", "hi" }, {
+        workspace = ws,
+        timeout_ms = 3000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 2, r.stderr)
+      T.assert_contains(r.stderr, "integer")
+    end
+  end)
+
+  T.test("--system-file resolves relative to workspace", function()
+    T.with_server("tests/fixtures/system_file.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-system-file")
+      assert(util.write_file(util.join(ws, "sys.txt"), "SYSFILE_WS_OK"))
+      local r = T.run_agent({ "--cwd", ws, "--system-file", "sys.txt", "-p", "hi" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 5000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_eq(trim(r.stdout), "SYSTEM_FILE_OK")
+    end)
+  end)
+
   T.test("session history and session id survive process restarts", function()
     T.with_server("tests/fixtures/resume.lua", {}, function(server)
       local ws = T.tmp_dir("e2e-resume")
@@ -283,6 +350,18 @@ return function(T)
       T.assert_eq(util.read_file(session_path), before)
       local archives = util.list_dir(util.join(ws, ".agent/archives")) or {}
       T.assert_eq(#archives, 0)
+      local r3 = T.run_agent({
+        "--no-resume", "--system-file", "does-not-exist.txt", "-p", "second",
+      }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 5000,
+      })
+      T.assert_true(r3 ~= nil)
+      T.assert_true(r3.exit_code ~= 0)
+      T.assert_contains(r3.stderr, "system-file")
+      T.assert_eq(util.read_file(session_path), before)
+      T.assert_eq(#(util.list_dir(util.join(ws, ".agent/archives")) or {}), 0)
     end)
   end)
 
@@ -752,6 +831,53 @@ return function(T)
       local side = util.read_file(marker) or ""
       local _, count = side:gsub("x", "")
       T.assert_eq(count, 1)
+    end)
+  end)
+
+  T.test("subagent checkpoint avoids repeating interrupted tool after shutdown", function()
+    T.with_server("tests/fixtures/subagent_shutdown_checkpoint.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-subagent-shutdown-checkpoint")
+      local marker = util.join(ws, "side_effect.log")
+      local cmd = string.format(
+        "( printf 'delegate\\n'; while [ ! -f %s ]; do sleep 0.05; done; printf '/exit\\n' ) | %s %s --enable-subagents --cwd %s",
+        util.shell_quote(marker),
+        util.shell_quote(T.interp),
+        util.shell_quote(T.agent_script),
+        util.shell_quote(ws)
+      )
+      local r1 = T.run_shell(cmd, {
+        env = T.agent_env(server),
+        timeout_ms = 8000,
+      })
+      T.assert_true(r1 ~= nil)
+      T.assert_eq(r1.exit_code, 0, r1.stderr)
+      T.assert_contains(r1.stdout, "PARENT_STARTED")
+      T.assert_true(util.file_exists(marker), "subagent tool did not start")
+      local side1 = util.read_file(marker) or ""
+      local _, count1 = side1:gsub("x", "")
+      T.assert_eq(count1, 1)
+
+      local r2 = T.run_agent({
+        "--enable-subagents", "--subagent-wait-ms", "6000", "-p", "continue",
+      }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 10000,
+      })
+      T.assert_true(r2 ~= nil)
+      T.assert_eq(r2.exit_code, 0, r2.stderr)
+      T.assert_eq(trim(r2.stdout), "PARENT_RECOVERED")
+      local side2 = util.read_file(marker) or ""
+      local _, count2 = side2:gsub("x", "")
+      T.assert_eq(count2, 1)
+      local sub_root = util.join(ws, ".agent/subagents")
+      local history
+      for _, id in ipairs(util.list_dir(sub_root) or {}) do
+        local p = util.join(sub_root, id .. "/history.json")
+        if util.file_exists(p) then history = util.read_file(p) end
+      end
+      T.assert_true(history ~= nil, "subagent history missing")
+      T.assert_contains(history, "Tool call interrupted")
     end)
   end)
 

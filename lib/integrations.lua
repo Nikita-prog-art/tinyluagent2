@@ -26,13 +26,13 @@ end
 
 function Manager:_resolve_file(path)
   local abs = util.abs_path(path, self.workspace)
-  if util.file_exists(abs) then return util.resolve_path(abs, self.workspace) end
+  if util.is_file(abs) then return util.resolve_path(abs, self.workspace) end
   local candidates = {
     util.join(abs, "integration.lua"),
     util.join(abs, "init.lua"),
   }
   for _, cand in ipairs(candidates) do
-    if util.file_exists(cand) then return util.resolve_path(cand, self.workspace) end
+    if util.is_file(cand) then return util.resolve_path(cand, self.workspace) end
   end
   return nil, "integration not found: " .. tostring(path)
 end

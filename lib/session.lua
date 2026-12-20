@@ -81,7 +81,8 @@ local function valid_message(message)
   return true
 end
 
-local function valid_messages(messages)
+local function valid_messages(messages, opts)
+  opts = opts or {}
   if type(messages) ~= "table" or not json.is_array(messages) then return false end
   local count, max_index = 0, 0
   for key in pairs(messages) do
@@ -113,9 +114,14 @@ local function valid_messages(messages)
     end
   end
   if pending_tool_ids then
+    if opts.allow_pending then return true end
     for _ in pairs(pending_tool_ids) do return false end
   end
   return true
+end
+
+function M.validate_messages(messages, opts)
+  return valid_messages(messages, opts)
 end
 
 function M.load()
@@ -130,6 +136,7 @@ function M.load()
     return nil, "unsupported session file format in " .. path
   end
   if type(data.session_id) ~= "string" or data.session_id == ""
+    or #data.session_id > 128
     or data.session_id:find("[%c]")
     or util.sanitize_utf8(data.session_id) ~= data.session_id then
     return nil, "invalid session_id in " .. path
@@ -151,8 +158,9 @@ local function new_archive_path(session_id)
   local dir = util.state_path("archives")
   local ok, err = util.mkdir_p(dir)
   if not ok then return nil, err end
-  local base = string.format("session-%s-%d",
-    util.sanitize_name(session_id or "unknown"), util.now_ms())
+  local safe_id = util.sanitize_name(session_id or "unknown")
+  if #safe_id > 80 then safe_id = safe_id:sub(1, 80) end
+  local base = string.format("session-%s-%d", safe_id, util.now_ms())
   local path = util.join(dir, base .. ".json.gz")
   local n = 1
   while util.file_exists(path) do

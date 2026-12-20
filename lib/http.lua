@@ -113,11 +113,15 @@ local function parse_url(url)
   if scheme ~= "http" and scheme ~= "https" then
     return nil, "unsupported URL scheme: " .. scheme
   end
-  local authority, pathq = rest:match("^([^/]*)(.*)$")
+  local authority, pathq = rest:match("^([^/?#]*)(.*)$")
   if authority == nil or authority == "" then return nil, "missing host in URL" end
-  if pathq == nil or pathq == "" then pathq = "/" end
+  if pathq == nil then pathq = "" end
   pathq = pathq:gsub("#.*$", "")
-  if pathq == "" then pathq = "/" end
+  if pathq == "" then
+    pathq = "/"
+  elseif pathq:sub(1, 1) == "?" then
+    pathq = "/" .. pathq
+  end
   if pathq:find("[\r\n]") then return nil, "newline in URL" end
   local host, port
   if authority:sub(1, 1) == "[" then
