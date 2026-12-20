@@ -23,6 +23,7 @@ function Agent.new(opts)
   self.llm_config = opts.llm_config or llm.defaults()
   self.max_iterations = tonumber(opts.max_iterations or util.getenv("AGENT_MAX_ITERATIONS", "100")) or 100
   self.enable_subagents = opts.enable_subagents == true
+  self.read_images = opts.read_images == true
   self.integrations_enabled = opts.integrations_enabled == true
   self.integrations = opts.integrations
   -- Snapshot integration tool descriptions at startup so the request prefix
@@ -37,6 +38,7 @@ function Agent.new(opts)
   self.parent_out_seq = nil
   self.session_id = opts.session_id or util.unique_id("sess_")
   self.jobs = {}
+  self.pending_images = {}
   self.handoff_pending = nil
   self.handoff_notify_tokens = tonumber(opts.handoff_notify_tokens) or HANDOFF_NOTIFY_TOKENS
   self.handoff_notified = opts.handoff_notified == true
@@ -165,6 +167,11 @@ function Agent:execute_tool(name, args)
   args = args or {}
   if name == "sh" then
     return tools.sh(self, args)
+  elseif name == "read_image" then
+    if not self.read_images then
+      return "Error: read_image is not enabled; start the agent with --read-images"
+    end
+    return tools.read_image(self, args)
   elseif name == "handoff" then
     local file_path = args.file_path
     if type(file_path) ~= "string" or file_path == "" then
@@ -431,6 +438,18 @@ function Agent:run_until_final(opts)
           content = util.sanitize_utf8(tostring(result)),
         }
         self:_history_changed()
+      end
+      if self.pending_images and #self.pending_images > 0 then
+        local images = self.pending_images
+        self.pending_images = {}
+        for _, image in ipairs(images) do
+          self.messages[#self.messages + 1] = {
+            role = "user",
+            content = string.format("[Image loaded: %s]", tostring(image.path)),
+            image_path = image.path,
+          }
+          self:_history_changed()
+        end
       end
       if self.handoff_pending then
         local hpath = self.handoff_pending

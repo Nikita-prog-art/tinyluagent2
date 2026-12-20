@@ -153,6 +153,34 @@ return function(T)
     end)
   end)
 
+  T.test("image_path placeholders round-trip only on user messages", function()
+    with_state(function()
+      local value = valid_session()
+      value.messages[#value.messages + 1] = {
+        role = "user",
+        content = "[Image loaded: /tmp/x.png]",
+        image_path = "/tmp/x.png",
+      }
+      write_session(value)
+      local data, err = session.load()
+      T.assert_true(data ~= nil, err)
+      T.assert_eq(data.messages[#data.messages].image_path, "/tmp/x.png")
+
+      local bad_cases = {
+        { "assistant image_path", { role = "assistant", content = "x", image_path = "/tmp/x.png" } },
+        { "empty image_path", { role = "user", content = "x", image_path = "" } },
+        { "non-string image_path", { role = "user", content = "x", image_path = 42 } },
+        { "nul image_path", { role = "user", content = "x", image_path = "/tmp/a\0b.png" } },
+      }
+      for _, case in ipairs(bad_cases) do
+        write_session({ version = 1, session_id = "main_x", messages = { case[2] } })
+        local d, derr = session.load()
+        T.assert_true(d == nil, "should reject: " .. case[1])
+        T.assert_true(derr ~= nil)
+      end
+    end)
+  end)
+
   T.test("session_id with control characters is rejected", function()
     with_state(function()
       write_session({ version = 1, session_id = "bad\r\nid", messages = {} })

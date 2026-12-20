@@ -57,6 +57,7 @@ Options:
   --stream / --no-stream     Enable/disable SSE streaming (default enabled; env AGENT_STREAM=0 disables)
   --max-iterations N         Max agent loop iterations (default 100)
   --enable-subagents         Add create_subagent and send_message tools
+  --read-images              Add the read_image tool (attach local images to the conversation)
   --integrations             Add integration_tool and integration_reload tools
   --integration PATH         Load an integration at startup (implies --integrations)
   --cwd DIR                  Workspace directory (default current directory)
@@ -156,6 +157,8 @@ local function parse_args(argv)
       opts.max_iterations = int_option("--max-iterations", need(a), 1)
     elseif a == "--enable-subagents" then
       opts.enable_subagents = true
+    elseif a == "--read-images" then
+      opts.read_images = true
     elseif a == "--integrations" then
       opts.integrations_enabled = true
     elseif a == "--integration" then
@@ -332,6 +335,7 @@ local llm_config = {
 }
 if llm_config.stream == nil then llm_config.stream = defaults.stream end
 local agent_config = {
+  read_images = opts.read_images == true,
   background_wait_ms = checked_int(
     opts.background_wait_ms or util.getenv("AGENT_BACKGROUND_WAIT_MS", "60000"),
     "--background-wait-ms", 1),
@@ -378,6 +382,7 @@ local agent = Agent.new({
   config = agent_config,
   max_iterations = max_iterations,
   enable_subagents = opts.enable_subagents,
+  read_images = opts.read_images,
   integrations_enabled = opts.integrations_enabled,
   integrations = integration_manager,
   subagents = subagent_manager,

@@ -64,6 +64,11 @@ local function valid_message(message)
   if type(message.role) ~= "string" or not VALID_ROLES[message.role] then return false end
   if message.content ~= nil and type(message.content) ~= "string" then return false end
   if message.reasoning_content ~= nil and type(message.reasoning_content) ~= "string" then return false end
+  if message.image_path ~= nil then
+    if message.role ~= "user" then return false end
+    if type(message.image_path) ~= "string" or message.image_path == "" then return false end
+    if message.image_path:find("\0", 1, true) then return false end
+  end
   if message.role == "tool" then
     if type(message.tool_call_id) ~= "string" or message.tool_call_id == "" then return false end
     if type(message.content) ~= "string" then return false end

@@ -276,6 +276,46 @@ function M.output_limit()
   return math.floor(n)
 end
 
+local B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+local function b64char(n)
+  if n == 64 then return "=" end
+  return B64_CHARS:sub(n + 1, n + 1)
+end
+
+function M.base64_encode(data)
+  if type(data) ~= "string" then return nil end
+  if data == "" then return "" end
+  local out = {}
+  local n = #data
+  for start = 1, n, 57 do
+    local stop = math.min(start + 56, n)
+    local block = {}
+    for i = start, stop, 3 do
+      local b1 = data:byte(i)
+      local b2 = data:byte(i + 1)
+      local b3 = data:byte(i + 2)
+      local c1 = math.floor(b1 / 4)
+      local c2 = (b1 % 4) * 16 + (b2 and math.floor(b2 / 16) or 0)
+      local c3 = b2 and ((b2 % 16) * 4 + (b3 and math.floor(b3 / 64) or 0)) or 64
+      local c4 = b3 and (b3 % 64) or 64
+      block[#block + 1] = b64char(c1) .. b64char(c2) .. b64char(c3) .. b64char(c4)
+    end
+    out[#out + 1] = table.concat(block)
+  end
+  return table.concat(out)
+end
+
+function M.image_mime(data)
+  if type(data) ~= "string" then return nil end
+  if #data >= 8 and data:sub(1, 8) == "\137PNG\r\n\26\n" then return "image/png" end
+  local b1, b2, b3 = data:byte(1), data:byte(2), data:byte(3)
+  if b1 == 0xFF and b2 == 0xD8 and b3 == 0xFF then return "image/jpeg" end
+  if #data >= 6 and (data:sub(1, 6) == "GIF87a" or data:sub(1, 6) == "GIF89a") then return "image/gif" end
+  if #data >= 12 and data:sub(1, 4) == "RIFF" and data:sub(9, 12) == "WEBP" then return "image/webp" end
+  return nil
+end
+
 function M.sanitize_name(name)
   return (tostring(name):gsub("[^%w_%-]", "_"))
 end

@@ -61,6 +61,59 @@ return function(T)
     end)
   end)
 
+  T.test("read_image attaches images to requests without storing bytes in session", function()
+    T.with_server("tests/fixtures/read_image.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-read-image")
+      assert(util.write_file(util.join(ws, "pic.png"), "\137PNG\r\n\26\nfake-png-data"))
+      local r = T.run_agent({ "--read-images", "-p", "show image" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 6000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_eq(trim(r.stdout), "IMAGE_OK")
+      local saved = util.read_file(util.join(ws, ".agent/session.json")) or ""
+      T.assert_contains(saved, "Image loaded:")
+      T.assert_contains(saved, "pic.png")
+      T.assert_contains(saved, "\"image_path\"")
+      T.assert_true(not saved:find("base64", 1, true), "session contains image data URL")
+      T.assert_true(not saved:find("iVBORw0KGgo", 1, true), "session contains base64 image bytes")
+      local log = T.read_log(server.log)
+      T.assert_true(#log >= 2)
+      local second = log[2].json
+      local saw_image = false
+      for _, m in ipairs(second.messages or {}) do
+        if type(m.content) == "table" then
+          for _, part in ipairs(m.content) do
+            if part.type == "image_url" and type(part.image_url) == "table"
+              and tostring(part.image_url.url):match("^data:image/png;base64,") then
+              saw_image = true
+            end
+          end
+        end
+      end
+      T.assert_true(saw_image, "second request did not include image_url")
+      T.assert_true(not (second.messages or {})[#second.messages].image_path, "internal field leaked")
+
+      local r2 = T.run_agent({ "-p", "again" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 6000,
+      })
+      T.assert_true(r2 ~= nil)
+      T.assert_eq(r2.exit_code, 0, r2.stderr)
+      T.assert_eq(trim(r2.stdout), "IMAGE_OK")
+      local log2 = T.read_log(server.log)
+      T.assert_true(#log2 >= 3)
+      local tools_names = {}
+      for _, def in ipairs(log2[#log2].json.tools or {}) do
+        tools_names[def["function"].name] = true
+      end
+      T.assert_true(tools_names.read_image == nil, "read_image tool should be off without --read-images")
+    end)
+  end)
+
   T.test("partial SSE failure rolls back stdout and retries in one-shot", function()
     T.with_server("tests/fixtures/llm_sse_interrupted.lua", {}, function(server)
       local ws = T.tmp_dir("e2e-sse-interrupted")

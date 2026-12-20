@@ -55,6 +55,25 @@ function M.definitions(agent)
     }
   )
 
+  if agent.read_images then
+    defs[#defs + 1] = function_schema(
+      "read_image",
+      "Load a local image file (PNG, JPEG, GIF or WebP) from the workspace or an absolute path "
+        .. "and attach it to the conversation so you can inspect it. "
+        .. "The image bytes are not stored in session history; only a placeholder with the file path is saved.",
+      {
+        type = "object",
+        properties = {
+          path = {
+            type = "string",
+            description = "Image file path, relative to workspace or absolute.",
+          },
+        },
+        required = { "path" },
+      }
+    )
+  end
+
   if agent.enable_subagents then
     defs[#defs + 1] = function_schema(
       "create_subagent",
@@ -298,6 +317,56 @@ function M.sh(agent, args)
   agent.jobs[id] = rec
   return job_info(agent, rec, result,
     string.format("foreground wait timed out after %dms; moved to background", wait_ms))
+end
+
+function M.read_image(agent, args)
+  if type(args) ~= "table" then return "Error: read_image arguments must be an object" end
+  local raw = args.path
+  if type(raw) ~= "string" or raw == "" then
+    return "Error: read_image requires a non-empty 'path' string"
+  end
+  if raw:find("\0", 1, true) then
+    return "Error: image path contains NUL byte"
+  end
+  local path = util.resolve_path(raw, agent.workspace)
+  if not util.is_file(path) then
+    return "Error: image file not found: " .. tostring(raw)
+  end
+  local max_bytes = tonumber(util.getenv("AGENT_IMAGE_MAX_BYTES", "10485760"))
+  if not max_bytes or max_bytes < 1 then max_bytes = 10485760 end
+  max_bytes = math.floor(max_bytes)
+  local f, ferr = io.open(path, "rb")
+  if not f then return "Error: cannot open image '" .. raw .. "': " .. tostring(ferr) end
+  local size = f:seek("end")
+  if not size then
+    f:close()
+    return "Error: cannot determine image size: " .. raw
+  end
+  if size <= 0 then
+    f:close()
+    return "Error: image is empty: " .. raw
+  end
+  if size > max_bytes then
+    f:close()
+    return string.format("Error: image is too large (%d bytes; max %d): %s", size, max_bytes, raw)
+  end
+  f:seek("set", 0)
+  local data = f:read("*a") or ""
+  f:close()
+  if #data ~= size then return "Error: cannot read full image: " .. raw end
+  local mime = util.image_mime(data)
+  if not mime then
+    return "Error: unsupported image format (expected PNG, JPEG, GIF or WebP): " .. raw
+  end
+  agent.pending_images = agent.pending_images or {}
+  agent.pending_images[#agent.pending_images + 1] = {
+    path = path,
+    mime = mime,
+    size = size,
+  }
+  return string.format(
+    "Image loaded: %s (%s, %d bytes). Image data is attached to the conversation and is not stored in session.json.",
+    path, mime, size)
 end
 
 function M.poll_jobs(agent)
