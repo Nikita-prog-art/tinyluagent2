@@ -445,7 +445,7 @@ function Agent:run_until_final(opts)
         for _, image in ipairs(images) do
           self.messages[#self.messages + 1] = {
             role = "user",
-            content = string.format("[Image loaded: %s]", tostring(image.path)),
+            content = string.format("[Image loaded: %s]", tostring(image.source_path or image.path)),
             image_path = image.path,
           }
           self:_history_changed()

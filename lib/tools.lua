@@ -358,9 +358,22 @@ function M.read_image(agent, args)
   if not mime then
     return "Error: unsupported image format (expected PNG, JPEG, GIF or WebP): " .. raw
   end
+  local ext = mime == "image/png" and "png"
+    or mime == "image/jpeg" and "jpg"
+    or mime == "image/gif" and "gif"
+    or "webp"
+  local snapshot_path = util.join(
+    util.state_path("images"),
+    util.unique_id("img_") .. "." .. ext
+  )
+  local wok, werr = util.write_atomic(snapshot_path, data)
+  if not wok then
+    return "Error: cannot save image snapshot: " .. tostring(werr)
+  end
   agent.pending_images = agent.pending_images or {}
   agent.pending_images[#agent.pending_images + 1] = {
-    path = path,
+    path = snapshot_path,
+    source_path = path,
     mime = mime,
     size = size,
   }

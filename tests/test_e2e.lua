@@ -64,7 +64,8 @@ return function(T)
   T.test("read_image attaches images to requests without storing bytes in session", function()
     T.with_server("tests/fixtures/read_image.lua", {}, function(server)
       local ws = T.tmp_dir("e2e-read-image")
-      assert(util.write_file(util.join(ws, "pic.png"), "\137PNG\r\n\26\nfake-png-data"))
+      local original = "\137PNG\r\n\26\nfake-png-data"
+      assert(util.write_file(util.join(ws, "pic.png"), original))
       local r = T.run_agent({ "--read-images", "-p", "show image" }, {
         env = T.agent_env(server),
         workspace = ws,
@@ -79,6 +80,13 @@ return function(T)
       T.assert_contains(saved, "\"image_path\"")
       T.assert_true(not saved:find("base64", 1, true), "session contains image data URL")
       T.assert_true(not saved:find("iVBORw0KGgo", 1, true), "session contains base64 image bytes")
+      local decoded = T.json.decode(saved)
+      local snapshot_path
+      for _, m in ipairs(decoded.messages or {}) do
+        if m.image_path then snapshot_path = m.image_path end
+      end
+      T.assert_true(snapshot_path ~= nil, "session has no image_path")
+      T.assert_eq(util.read_file(snapshot_path), original)
       local log = T.read_log(server.log)
       T.assert_true(#log >= 2)
       local second = log[2].json
@@ -96,6 +104,7 @@ return function(T)
       T.assert_true(saw_image, "second request did not include image_url")
       T.assert_true(not (second.messages or {})[#second.messages].image_path, "internal field leaked")
 
+      assert(util.write_file(util.join(ws, "pic.png"), "\137PNG\r\n\26\nCHANGED-on-disk"))
       local r2 = T.run_agent({ "-p", "again" }, {
         env = T.agent_env(server),
         workspace = ws,
@@ -106,6 +115,19 @@ return function(T)
       T.assert_eq(trim(r2.stdout), "IMAGE_OK")
       local log2 = T.read_log(server.log)
       T.assert_true(#log2 >= 3)
+      local expected_url = "data:image/png;base64," .. util.base64_encode(original)
+      local saw_original_after_change = false
+      for _, m in ipairs(log2[#log2].json.messages or {}) do
+        if type(m.content) == "table" then
+          for _, part in ipairs(m.content) do
+            if part.type == "image_url" and type(part.image_url) == "table"
+              and part.image_url.url == expected_url then
+              saw_original_after_change = true
+            end
+          end
+        end
+      end
+      T.assert_true(saw_original_after_change, "chat image changed after source file changed")
       local tools_names = {}
       for _, def in ipairs(log2[#log2].json.tools or {}) do
         tools_names[def["function"].name] = true
