@@ -384,14 +384,99 @@ end
 
 local streamed_chars = 0
 local streamed_last = ""
+local stream_mode = nil
+local stream_attempt = nil
 
 local function reset_stream_output()
   streamed_chars = 0
   streamed_last = ""
 end
 
+local function detect_stream_mode()
+  if stream_mode then return stream_mode end
+  if util.is_tty(1) then
+    stream_mode = "tty"
+  else
+    io.stdout:flush()
+    local pos = tonumber(C.lseek(1, 0, 1))
+    if pos and pos >= 0 then stream_mode = "file" else stream_mode = "buffer" end
+  end
+  return stream_mode
+end
+
+local function stream_attempt_start()
+  local mode = detect_stream_mode()
+  local state = {
+    mode = mode,
+    base_chars = streamed_chars,
+    base_last = streamed_last,
+    chunks = {},
+    chars = 0,
+    last = "",
+    start_pos = nil,
+    cursor_saved = false,
+  }
+  if mode == "file" then
+    io.stdout:flush()
+    state.start_pos = tonumber(C.lseek(1, 0, 1))
+  end
+  stream_attempt = state
+end
+
+local function stream_attempt_success()
+  local state = stream_attempt
+  stream_attempt = nil
+  if not state then return end
+  if state.mode == "buffer" and state.chars > 0 then
+    io.stdout:write(table.concat(state.chunks))
+    io.stdout:flush()
+    streamed_chars = streamed_chars + state.chars
+    streamed_last = state.last
+  end
+end
+
+local function stream_attempt_failed()
+  local state = stream_attempt
+  stream_attempt = nil
+  if not state then return end
+  if state.mode == "buffer" then
+    return
+  elseif state.mode == "tty" then
+    if state.cursor_saved then
+      io.stdout:write("\27[u\27[J")
+      io.stdout:flush()
+    end
+  elseif state.mode == "file" then
+    io.stdout:flush()
+    if state.start_pos and state.start_pos >= 0 then
+      C.lseek(1, state.start_pos, 0)
+      C.ftruncate(1, state.start_pos)
+    end
+  end
+  streamed_chars = state.base_chars
+  streamed_last = state.base_last
+end
+
 local function stream_delta(kind, text)
   if kind ~= "content" or type(text) ~= "string" or text == "" then return end
+  local state = stream_attempt
+  if not state then
+    io.stdout:write(text)
+    io.stdout:flush()
+    streamed_chars = streamed_chars + #text
+    streamed_last = text:sub(-1)
+    return
+  end
+  if state.mode == "buffer" then
+    state.chunks[#state.chunks + 1] = text
+    state.chars = state.chars + #text
+    state.last = text:sub(-1)
+    return
+  end
+  if state.mode == "tty" and not state.cursor_saved then
+    io.stdout:write("\27[s")
+    state.cursor_saved = true
+  end
   io.stdout:write(text)
   io.stdout:flush()
   streamed_chars = streamed_chars + #text
@@ -427,6 +512,10 @@ local function run_one_shot()
     wait_subagents = true,
     wait_jobs = true,
     on_delta = stream_delta,
+    live_delta = true,
+    on_attempt_start = stream_attempt_start,
+    on_attempt_success = stream_attempt_success,
+    on_attempt_failed = stream_attempt_failed,
     on_llm_response = finish_streamed_response,
     on_final_content = emit_final_text,
   })
@@ -468,6 +557,10 @@ local function assistant_turn(content, turn_opts)
   local o = {}
   for k, v in pairs(turn_opts or { wait_subagents = false }) do o[k] = v end
   o.on_delta = stream_delta
+  o.live_delta = true
+  o.on_attempt_start = stream_attempt_start
+  o.on_attempt_success = stream_attempt_success
+  o.on_attempt_failed = stream_attempt_failed
   o.on_llm_response = finish_streamed_response
   o.on_final_content = emit_final_text
   reset_stream_output()

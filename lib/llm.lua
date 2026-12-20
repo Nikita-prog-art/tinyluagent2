@@ -195,10 +195,6 @@ local function new_sse_parser(on_delta)
   return parser
 end
 
-local function parser_has_output(parser)
-  return parser.content ~= "" or parser.reasoning ~= "" or next(parser.tool_calls) ~= nil
-end
-
 local function parser_message(parser)
   local msg = { role = "assistant", content = parser.content }
   if parser.reasoning ~= "" then msg.reasoning_content = parser.reasoning end
@@ -260,6 +256,16 @@ function M.chat(config, messages, tools, opts)
     headers["x-safeproxy-session"] = config.session_id
   end
 
+  local live_delta = opts.live_delta == true
+  local current_deltas = {}
+  local function delta_handler()
+    if not opts.on_delta then return nil end
+    if live_delta then return opts.on_delta end
+    return function(kind, text)
+      current_deltas[#current_deltas + 1] = { kind, text }
+    end
+  end
+
   local retries = tonumber(opts.retries) or tonumber(config.retries)
   if retries == nil then retries = 2 end
   if retries < 0 then retries = 0 end
@@ -267,7 +273,7 @@ function M.chat(config, messages, tools, opts)
   local retry_delay_ms = math.max(0, tonumber(opts.retry_delay_ms) or tonumber(config.retry_delay_ms) or 200)
 
   local function attempt_request()
-    local parser = new_sse_parser(opts.on_delta)
+    local parser = new_sse_parser(delta_handler())
     local sse_mode = false
     local res, err = http.request({
       method = "POST",
@@ -301,14 +307,13 @@ function M.chat(config, messages, tools, opts)
     if sse_mode then
       parser:finish()
       if parser.error then
-        local can_retry = not parser_has_output(parser)
-        return nil, "LLM SSE error: " .. tostring(parser.error), can_retry
+        return nil, "LLM SSE error: " .. tostring(parser.error), true
       end
       if not parser.saw_event then
         return nil, "LLM SSE response contained no data events", true
       end
       if not parser.done then
-        return nil, "LLM SSE stream ended before [DONE]", not parser_has_output(parser)
+        return nil, "LLM SSE stream ended before [DONE]", true
       end
       if parser.finish_reason == "length" then
         return nil, "LLM response truncated (finish_reason=length)", false
@@ -351,12 +356,21 @@ function M.chat(config, messages, tools, opts)
 
   local last_result, last_err
   for attempt = 1, attempts do
+    current_deltas = {}
+    if opts.on_attempt_start then opts.on_attempt_start(attempt) end
     local started = util.now_ms()
     local result, err, retryable = attempt_request()
     if result then
+      if opts.on_attempt_success then opts.on_attempt_success(attempt) end
+      if not live_delta and opts.on_delta then
+        for _, delta in ipairs(current_deltas) do
+          opts.on_delta(delta[1], delta[2])
+        end
+      end
       result.elapsed_ms = util.now_ms() - started
       return result
     end
+    if opts.on_attempt_failed then opts.on_attempt_failed(attempt) end
     last_err = err
     last_result = nil
     if not retryable or attempt >= attempts then break end

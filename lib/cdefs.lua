@@ -77,6 +77,8 @@ int unsetenv(const char *name);
 pid_t getpid(void);
 pid_t getppid(void);
 int isatty(int fd);
+long lseek(int fd, long offset, int whence);
+int ftruncate(int fd, long length);
 int nanosleep(const struct timespec *req, struct timespec *rem);
 int clock_gettime(int clk_id, struct timespec *tp);
 const char *strerror(int errnum);

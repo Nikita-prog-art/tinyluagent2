@@ -61,6 +61,46 @@ return function(T)
     end)
   end)
 
+  T.test("partial SSE failure rolls back stdout and retries in one-shot", function()
+    T.with_server("tests/fixtures/llm_sse_interrupted.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-sse-interrupted")
+      local r = T.run_agent({ "--llm-retries", "1", "--llm-retry-delay-ms", "1", "-p", "hi" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 6000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_eq(trim(r.stdout), "FINAL")
+      T.assert_true(not r.stdout:find("PARTIAL", 1, true))
+      T.assert_eq(#T.read_log(server.log), 2)
+      local saved = util.read_file(util.join(ws, ".agent/session.json")) or ""
+      T.assert_true(not saved:find("PARTIAL", 1, true))
+      T.assert_contains(saved, "FINAL")
+    end)
+  end)
+
+  T.test("partial SSE failure rolls back buffered output when stdout is a pipe", function()
+    T.with_server("tests/fixtures/llm_sse_interrupted.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-sse-interrupted-pipe")
+      local cmd = string.format(
+        "%s %s --llm-retries 1 --llm-retry-delay-ms 1 --cwd %s -p hi | cat",
+        util.shell_quote(T.interp),
+        util.shell_quote(T.agent_script),
+        util.shell_quote(ws)
+      )
+      local r = T.run_shell(cmd, {
+        env = T.agent_env(server),
+        timeout_ms = 6000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_eq(trim(r.stdout), "FINAL")
+      T.assert_true(not r.stdout:find("PARTIAL", 1, true))
+      T.assert_eq(#T.read_log(server.log), 2)
+    end)
+  end)
+
   T.test("session history and session id survive process restarts", function()
     T.with_server("tests/fixtures/resume.lua", {}, function(server)
       local ws = T.tmp_dir("e2e-resume")

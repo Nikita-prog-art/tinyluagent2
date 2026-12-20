@@ -73,6 +73,23 @@ return function(T)
     end)
   end)
 
+  T.test("partial SSE stream is retried without duplicate deltas", function()
+    T.with_server("tests/fixtures/llm_sse_interrupted.lua", {}, function(server)
+      local deltas = {}
+      local r, err = llm.chat(config(server, { retries = 1, retry_delay_ms = 1 }), {
+        { role = "user", content = "hi" },
+      }, nil, {
+        on_delta = function(kind, text)
+          deltas[#deltas + 1] = kind .. ":" .. text
+        end,
+      })
+      T.assert_true(r ~= nil, err)
+      T.assert_eq(r.message.content, "FINAL")
+      T.assert_eq(table.concat(deltas, "|"), "content:FINAL")
+      T.assert_eq(#T.read_log(server.log), 2)
+    end)
+  end)
+
   T.test("LLM retries a transient HTTP error and then succeeds", function()
     T.with_server("tests/fixtures/llm_retry.lua", {}, function(server)
       local r, err = llm.chat(config(server, { retries = 2, retry_delay_ms = 1 }), {
