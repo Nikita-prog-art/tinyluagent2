@@ -427,10 +427,12 @@ local streamed_chars = 0
 local streamed_last = ""
 local stream_mode = nil
 local stream_attempt = nil
+local reasoning_open = false
 
 local function reset_stream_output()
   streamed_chars = 0
   streamed_last = ""
+  reasoning_open = false
 end
 
 local function detect_stream_mode()
@@ -458,6 +460,7 @@ end
 
 local function stream_attempt_start()
   local mode = detect_stream_mode()
+  reasoning_open = false
   local state = {
     mode = mode,
     base_chars = streamed_chars,
@@ -507,10 +510,10 @@ local function stream_attempt_failed()
   end
   streamed_chars = state.base_chars
   streamed_last = state.base_last
+  reasoning_open = false
 end
 
-local function stream_delta(kind, text)
-  if kind ~= "content" or type(text) ~= "string" or text == "" then return end
+local function stream_write(text)
   local state = stream_attempt
   if not state then
     io.stdout:write(text)
@@ -535,6 +538,24 @@ local function stream_delta(kind, text)
   streamed_last = text:sub(-1)
 end
 
+local function stream_delta(kind, text)
+  if type(text) ~= "string" or text == "" then return end
+  if kind == "reasoning" then
+    if not reasoning_open then
+      if streamed_chars > 0 and streamed_last ~= "\n" then stream_write("\n") end
+      reasoning_open = true
+      stream_write("[reasoning] ")
+    end
+    stream_write(text)
+  elseif kind == "content" then
+    if reasoning_open then
+      reasoning_open = false
+      if streamed_last ~= "\n" then stream_write("\n") end
+    end
+    stream_write(text)
+  end
+end
+
 local function finish_stream_output()
   if streamed_chars > 0 then
     if streamed_last ~= "\n" then
@@ -544,6 +565,7 @@ local function finish_stream_output()
     streamed_chars = 0
     streamed_last = ""
   end
+  reasoning_open = false
 end
 
 local function emit_final_text(text)
@@ -558,6 +580,37 @@ local function finish_streamed_response(resp)
   if resp and resp.streamed then finish_stream_output() end
 end
 
+local function write_activity_line(line)
+  finish_stream_output()
+  io.stdout:write(line)
+  if line:sub(-1) ~= "\n" then io.stdout:write("\n") end
+  io.stdout:flush()
+end
+
+local function emit_tool_calls(msg)
+  if type(msg) ~= "table" or type(msg.tool_calls) ~= "table" then return end
+  for _, tc in ipairs(msg.tool_calls) do
+    local fn = type(tc) == "table" and tc["function"] or nil
+    if type(fn) == "table" then
+      local args = fn.arguments
+      if args == nil then args = "{}" end
+      write_activity_line("[tool call] " .. tostring(fn.name or "?") .. " " .. tostring(args))
+    end
+  end
+end
+
+local function handle_llm_response(resp)
+  if not resp then return end
+  local msg = resp.message
+  if not resp.streamed and type(msg) == "table"
+    and type(msg.reasoning_content) == "string" and msg.reasoning_content ~= "" then
+    stream_delta("reasoning", msg.reasoning_content)
+    finish_stream_output()
+  end
+  finish_streamed_response(resp)
+  if type(msg) == "table" then emit_tool_calls(msg) end
+end
+
 local function run_one_shot()
   reset_stream_output()
   local final, meta = agent:run_turn(opts.prompt, {
@@ -568,7 +621,7 @@ local function run_one_shot()
     on_attempt_start = stream_attempt_start,
     on_attempt_success = stream_attempt_success,
     on_attempt_failed = stream_attempt_failed,
-    on_llm_response = finish_streamed_response,
+    on_llm_response = handle_llm_response,
     on_final_content = emit_final_text,
   })
   if final == nil then

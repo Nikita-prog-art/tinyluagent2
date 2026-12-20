@@ -5,7 +5,15 @@ return function(T)
   T.section("e2e")
 
   local function trim(s)
-    return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+    s = tostring(s or "")
+    local kept = {}
+    for line in (s .. "\n"):gmatch("(.-)\n") do
+      if not line:match("^%[tool call%] ") then
+        kept[#kept + 1] = line
+      end
+    end
+    s = table.concat(kept, "\n")
+    return (s:gsub("^%s+", ""):gsub("%s+$", ""))
   end
 
   T.test("one-shot calls safeproxy-compatible chat completions", function()
@@ -58,6 +66,51 @@ return function(T)
       local log = T.read_log(server.log)
       T.assert_eq(#log, 1)
       T.assert_eq(log[1].json.stream, true)
+    end)
+  end)
+
+  T.test("one-shot prints reasoning_content and tool calls to stdout", function()
+    T.with_server("tests/fixtures/llm_sse_activity.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-activity")
+      local r = T.run_agent({ "-p", "hi" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 6000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      local out = r.stdout or ""
+      T.assert_contains(out, "[reasoning] THINK MORE")
+      T.assert_contains(out, "[tool call] sh ")
+      T.assert_contains(out, '"command":"printf activity"')
+      T.assert_contains(out, "[reasoning] FINAL_THINK")
+      T.assert_contains(out, "ACTIVITY_OK")
+      local first_reasoning = out:find("[reasoning] THINK MORE", 1, true)
+      local tool_call = out:find("[tool call] sh ", 1, true)
+      local final_reasoning = out:find("[reasoning] FINAL_THINK", 1, true)
+      local final_content = out:find("ACTIVITY_OK", 1, true)
+      T.assert_true(first_reasoning < tool_call, "reasoning must precede the tool call")
+      T.assert_true(tool_call < final_reasoning, "tool call must precede the next response")
+      T.assert_true(final_reasoning < final_content, "final reasoning must precede final content")
+    end)
+  end)
+
+  T.test("non-streamed reasoning_content and tool calls are printed to stdout", function()
+    T.with_server("tests/fixtures/reasoning_json.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-reasoning-json")
+      local r = T.run_agent({ "--no-stream", "-p", "hi" }, {
+        env = T.agent_env(server),
+        workspace = ws,
+        timeout_ms = 6000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      local out = r.stdout or ""
+      T.assert_contains(out, "[reasoning] JSON_THINK")
+      T.assert_contains(out, "[tool call] sh ")
+      T.assert_contains(out, '"command":"printf json-activity"')
+      T.assert_contains(out, "[reasoning] JSON_FINAL_THINK")
+      T.assert_contains(out, "JSON_OK")
     end)
   end)
 
@@ -143,6 +196,7 @@ return function(T)
       T.assert_eq(r.exit_code, 0, r.stderr)
       T.assert_eq(trim(r.stdout), "FINAL")
       T.assert_true(not r.stdout:find("PARTIAL", 1, true))
+      T.assert_true(not r.stdout:find("PARTIAL_THINK", 1, true))
       T.assert_eq(#T.read_log(server.log), 2)
       local saved = util.read_file(util.join(ws, ".agent/session.json")) or ""
       T.assert_true(not saved:find("PARTIAL", 1, true))

@@ -4,6 +4,7 @@ return function(req, state)
   state.calls = (state.calls or 0) + 1
   if state.calls == 1 then
     return h.sse({
+      { model = "mock-sse", choices = { { index = 0, delta = { reasoning_content = "PARTIAL_THINK " } } } },
       { model = "mock-sse", choices = { { index = 0, delta = { content = "PARTIAL" } } } },
     })
   end
