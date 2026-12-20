@@ -110,7 +110,8 @@ local function parse_args(argv)
   end
   local function int_option(flag, raw, min)
     local n = tonumber(raw)
-    if not n or n ~= math.floor(n) or n < min then
+    if not n or n ~= n or n == math.huge or n == -math.huge
+      or n ~= math.floor(n) or n < min or n > 2147483647 then
       if min == 1 then
         die(flag .. " must be a positive integer")
       else
@@ -222,6 +223,7 @@ if arg[1] == "--subagent-worker" or (arg[1] and arg[1]:match("^%-%-subagent%-wor
 end
 
 local opts = parse_args(arg)
+util.install_shutdown_signals()
 if opts.cwd ~= nil and opts.cwd == "" then
   die("--cwd requires a non-empty directory")
 end
@@ -262,6 +264,44 @@ if opts.log_file then
   local ok, err = pcall(util.set_log_file, opts.log_file)
   if not ok then die("cannot open log file: " .. tostring(err)) end
 end
+
+local defaults = llm.defaults()
+local function checked_int(value, name, min)
+  local n = tonumber(value)
+  if not n or n ~= n or n == math.huge or n == -math.huge
+    or n ~= math.floor(n) or n < min or n > 2147483647 then
+    if min == 1 then die(name .. " must be a positive integer") end
+    die(name .. " must be a non-negative integer")
+  end
+  return n
+end
+local llm_config = {
+  base_url = opts.base_url or defaults.base_url,
+  api_key = opts.api_key or defaults.api_key,
+  model = opts.model or defaults.model,
+  timeout_ms = checked_int(opts.llm_timeout_ms or defaults.timeout_ms, "LLM timeout", 1),
+  max_tokens = defaults.max_tokens,
+  stream = opts.stream,
+  retries = checked_int(opts.llm_retries or defaults.retries, "LLM retries", 0),
+  retry_delay_ms = checked_int(opts.llm_retry_delay_ms or defaults.retry_delay_ms, "LLM retry delay", 0),
+  session_id = nil,
+}
+if llm_config.stream == nil then llm_config.stream = defaults.stream end
+local agent_config = {
+  read_images = opts.read_images == true,
+  background_wait_ms = checked_int(
+    opts.background_wait_ms or util.getenv("AGENT_BACKGROUND_WAIT_MS", "60000"),
+    "--background-wait-ms", 1),
+  subagent_wait_ms = checked_int(
+    opts.subagent_wait_ms or util.getenv("AGENT_SUBAGENT_WAIT_MS", "600000"),
+    "--subagent-wait-ms", 1),
+  subagent_idle_ms = checked_int(
+    opts.subagent_idle_ms or util.getenv("AGENT_SUBAGENT_IDLE_MS", "120000"),
+    "--subagent-idle-ms", 1),
+}
+local max_iterations = checked_int(
+  opts.max_iterations or util.getenv("AGENT_MAX_ITERATIONS", "100"),
+  "--max-iterations", 1)
 
 local is_one_shot = opts.prompt ~= nil
 if is_one_shot and (opts.integrations_enabled or #opts.integration_paths > 0) then
@@ -311,44 +351,9 @@ else
   end
 end
 
-local defaults = llm.defaults()
-local function checked_int(value, name, min)
-  local n = tonumber(value)
-  if not n or n ~= math.floor(n) or n < min then
-    if min == 1 then die(name .. " must be a positive integer") end
-    die(name .. " must be a non-negative integer")
-  end
-  return n
-end
-local llm_config = {
-  base_url = opts.base_url or defaults.base_url,
-  api_key = opts.api_key or defaults.api_key,
-  model = opts.model or defaults.model,
-  timeout_ms = checked_int(opts.llm_timeout_ms or defaults.timeout_ms, "LLM timeout", 1),
-  max_tokens = defaults.max_tokens,
-  stream = opts.stream,
-  retries = checked_int(opts.llm_retries or defaults.retries, "LLM retries", 0),
-  retry_delay_ms = checked_int(opts.llm_retry_delay_ms or defaults.retry_delay_ms, "LLM retry delay", 0),
-  session_id = (saved_session and type(saved_session.session_id) == "string"
-    and saved_session.session_id ~= "" and saved_session.session_id)
-    or util.unique_id("main_"),
-}
-if llm_config.stream == nil then llm_config.stream = defaults.stream end
-local agent_config = {
-  read_images = opts.read_images == true,
-  background_wait_ms = checked_int(
-    opts.background_wait_ms or util.getenv("AGENT_BACKGROUND_WAIT_MS", "60000"),
-    "--background-wait-ms", 1),
-  subagent_wait_ms = checked_int(
-    opts.subagent_wait_ms or util.getenv("AGENT_SUBAGENT_WAIT_MS", "600000"),
-    "--subagent-wait-ms", 1),
-  subagent_idle_ms = checked_int(
-    opts.subagent_idle_ms or util.getenv("AGENT_SUBAGENT_IDLE_MS", "120000"),
-    "--subagent-idle-ms", 1),
-}
-local max_iterations = checked_int(
-  opts.max_iterations or util.getenv("AGENT_MAX_ITERATIONS", "100"),
-  "--max-iterations", 1)
+llm_config.session_id = (saved_session and type(saved_session.session_id) == "string"
+  and saved_session.session_id ~= "" and saved_session.session_id)
+  or util.unique_id("main_")
 
 local subagent_manager
 if opts.enable_subagents then
@@ -568,6 +573,11 @@ local function run_one_shot()
   })
   if final == nil then
     finish_stream_output()
+    local sig = util.shutdown_signal()
+    if sig ~= 0 then
+      cleanup()
+      os.exit(128 + sig)
+    end
     eprint("error: %s", tostring(meta))
     cleanup()
     os.exit(1)
@@ -577,8 +587,17 @@ local function run_one_shot()
   else
     emit_final_text(final)
   end
-  persist_session()
+  local sig = util.shutdown_signal()
+  if sig ~= 0 then
+    cleanup()
+    os.exit(128 + sig)
+  end
+  local saved, serr = persist_session()
   cleanup()
+  if not saved then
+    eprint("error: cannot save session: %s", tostring(serr))
+    os.exit(1)
+  end
   os.exit(0)
 end
 
@@ -762,7 +781,7 @@ if stdin_tty then
   util.info("tinyluagent REPL (%s). /help for commands, /exit to quit.", VERSION)
 end
 
-while running do
+while running and util.shutdown_signal() == 0 do
   if need_prompt and stdin_tty then
     io.stdout:write("> ")
     io.stdout:flush()
@@ -809,4 +828,8 @@ while running do
 end
 
 cleanup()
+local final_sig = util.shutdown_signal()
+if final_sig ~= 0 then
+  os.exit(128 + final_sig)
+end
 os.exit(0)

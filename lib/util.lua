@@ -84,6 +84,28 @@ function M.now_ms()
   return tonumber(os.clock()) * 1000
 end
 
+local shutdown_signal_value = ffi.new("int[1]")
+local shutdown_signal_handler = nil
+
+function M.install_shutdown_signals()
+  if shutdown_signal_handler then return end
+  shutdown_signal_handler = ffi.cast("sighandler_t", function(sig)
+    shutdown_signal_value[0] = sig
+  end)
+  C.signal(2, shutdown_signal_handler)
+  C.signal(15, shutdown_signal_handler)
+  C.siginterrupt(2, 1)
+  C.siginterrupt(15, 1)
+end
+
+function M.shutdown_signal()
+  return tonumber(shutdown_signal_value[0]) or 0
+end
+
+function M.clear_shutdown_signal()
+  shutdown_signal_value[0] = 0
+end
+
 function M.sleep(ms)
   if not ms or ms <= 0 then return end
   local req = ffi.new("struct timespec")
@@ -93,6 +115,7 @@ function M.sleep(ms)
   while C.nanosleep(req, rem) ~= 0 do
     local e = ffi.errno()
     if e ~= 4 then break end -- EINTR
+    if M.shutdown_signal() ~= 0 then break end
     req = rem
   end
 end
@@ -140,6 +163,12 @@ function M.file_exists(path)
   local f = io.open(path, "rb")
   if f then f:close(); return true end
   return false
+end
+
+function M.path_exists(path)
+  if not path or path == "" then return false end
+  local st = ffi.new("struct stat")
+  return C.stat(path, st) == 0
 end
 
 function M.is_dir(path)

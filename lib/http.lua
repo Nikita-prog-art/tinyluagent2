@@ -7,6 +7,8 @@ local util = require("lib.util")
 
 local M = {}
 
+local MSG_NOSIGNAL = 0x4000
+
 local AF_UNSPEC = 0
 local SOCK_STREAM = 1
 local SOL_SOCKET = 1
@@ -172,6 +174,10 @@ local function connect_tcp(host, port, connect_timeout_ms, io_timeout_ms)
   local last_err = "connect failed"
   local deadline = util.now_ms() + connect_timeout_ms
   while ai ~= nil do
+    if util.shutdown_signal() ~= 0 then
+      C.freeaddrinfo(res[0])
+      return nil, "shutdown requested"
+    end
     local fd = C.socket(ai.ai_family, SOCK_STREAM, 0)
     if fd >= 0 then
       local oldflags = C.fcntl(fd, F_GETFL, 0)
@@ -205,6 +211,10 @@ local function connect_tcp(host, port, connect_timeout_ms, io_timeout_ms)
             end
           elseif pr == 0 then
             last_err = "connect timeout"
+          elseif util.shutdown_signal() ~= 0 then
+            C.close(fd)
+            C.freeaddrinfo(res[0])
+            return nil, "shutdown requested"
           else
             last_err = "poll failed"
           end
@@ -243,9 +253,10 @@ local function plain_conn(fd, deadline)
     local p = ffi.cast("const uint8_t *", data)
     local off = 0
     while off < len do
+      if util.shutdown_signal() ~= 0 then return nil, "shutdown requested" end
       local tok, terr = self:prepare_io()
       if not tok then return nil, terr end
-      local n = C.send(self.fd, p + off, len - off, 0)
+      local n = C.send(self.fd, p + off, len - off, MSG_NOSIGNAL)
       if n < 0 then
         local e = ffi.errno()
         if e == 4 then -- EINTR
@@ -266,6 +277,7 @@ local function plain_conn(fd, deadline)
   function conn:recv(n)
     local buf = ffi.new("uint8_t[?]", n)
     while true do
+      if util.shutdown_signal() ~= 0 then return nil, "shutdown requested" end
       local tok, terr = self:prepare_io()
       if not tok then return nil, terr end
       local r = C.recv(self.fd, buf, n, 0)
@@ -304,6 +316,7 @@ local function ssl_conn_wrap(fd, ssl_conn, lib, crypto, deadline)
     local off = 0
     local tries = 0
     while off < len do
+      if util.shutdown_signal() ~= 0 then return nil, "shutdown requested" end
       local tok, terr = self:prepare_io()
       if not tok then return nil, terr end
       local n = lib.SSL_write(self.ssl, p + off, len - off)
@@ -328,6 +341,7 @@ local function ssl_conn_wrap(fd, ssl_conn, lib, crypto, deadline)
     local buf = ffi.new("uint8_t[?]", n)
     local tries = 0
     while true do
+      if util.shutdown_signal() ~= 0 then return nil, "shutdown requested" end
       local tok, terr = self:prepare_io()
       if not tok then return nil, terr end
       local r = lib.SSL_read(self.ssl, buf, n)
@@ -364,6 +378,14 @@ local function ssl_conn_wrap(fd, ssl_conn, lib, crypto, deadline)
   return conn
 end
 
+local function is_ip_literal(host)
+  if type(host) ~= "string" or host == "" then return false end
+  local buf = ffi.new("uint8_t[16]")
+  if C.inet_pton(2, host, buf) == 1 then return true end -- AF_INET
+  if C.inet_pton(10, host, buf) == 1 then return true end -- AF_INET6
+  return false
+end
+
 local function connect_tls(fd, host, deadline)
   local lib, crypto, err = load_openssl()
   if not lib then return nil, err end
@@ -375,14 +397,29 @@ local function connect_tls(fd, host, deadline)
     lib.SSL_free(ssl_conn)
     return nil, "SSL_set_fd failed"
   end
-  -- SNI (not for IP literals, but harmless for them in practice).
-  lib.SSL_ctrl(ssl_conn, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name, ffi.cast("void *", host))
-  local ok_host, host_res = pcall(function()
-    return lib.SSL_set1_host(ssl_conn, host)
-  end)
-  if not ok_host or host_res ~= 1 then
-    lib.SSL_free(ssl_conn)
-    return nil, "cannot enable TLS hostname verification"
+  if is_ip_literal(host) then
+    -- IP literals must be verified against IP SANs; SNI is DNS-only.
+    local ok_ip, param = pcall(function() return lib.SSL_get0_param(ssl_conn) end)
+    local ip_res = 0
+    if ok_ip and param ~= nil then
+      local ok_set, res = pcall(function()
+        return crypto.X509_VERIFY_PARAM_set1_ip_asc(param, host)
+      end)
+      if ok_set then ip_res = res end
+    end
+    if ip_res ~= 1 then
+      lib.SSL_free(ssl_conn)
+      return nil, "cannot enable TLS IP verification"
+    end
+  else
+    lib.SSL_ctrl(ssl_conn, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name, ffi.cast("void *", host))
+    local ok_host, host_res = pcall(function()
+      return lib.SSL_set1_host(ssl_conn, host)
+    end)
+    if not ok_host or host_res ~= 1 then
+      lib.SSL_free(ssl_conn)
+      return nil, "cannot enable TLS hostname verification"
+    end
   end
   local tries = 0
   while true do
@@ -426,6 +463,7 @@ end
 local function parse_response(conn, max_bytes, opts)
   opts = opts or {}
   local buf = ""
+  local pos = 1
   local body_parts = {}
   local body_len = 0
   local function emit(data)
@@ -444,6 +482,12 @@ local function parse_response(conn, max_bytes, opts)
     buf = buf .. data
     return #data > 0
   end
+  local function compact()
+    if pos > 1 then
+      buf = buf:sub(pos)
+      pos = 1
+    end
+  end
 
   local header_end
   while true do
@@ -455,7 +499,8 @@ local function parse_response(conn, max_bytes, opts)
   end
 
   local head = buf:sub(1, header_end - 1)
-  local pos = header_end + 4
+  pos = header_end + 4
+  compact()
   local first_line, rest = head:match("^([^\r\n]+)\r\n?(.*)$")
   if not first_line then return nil, "malformed HTTP response" end
   local status = tonumber(first_line:match("^HTTP/%d+%.%d+%s+(%d+)"))
@@ -484,17 +529,20 @@ local function parse_response(conn, max_bytes, opts)
       local size = tonumber(size_hex, 16)
       if not size then return nil, "malformed chunk size" end
       pos = line_end + 2
+      compact()
       if size == 0 then
         -- Consume optional trailers and the terminating blank line.
         while true do
           if pos + 1 <= #buf then
             if buf:sub(pos, pos + 1) == "\r\n" then
               pos = pos + 2
+              compact()
               break
             end
             local te_end = buf:find("\r\n", pos, true)
             if te_end then
               pos = te_end + 2
+              compact()
             else
               local more, err = pull()
               if more == nil then return nil, err end
@@ -518,10 +566,11 @@ local function parse_response(conn, max_bytes, opts)
         return nil, "missing chunk CRLF"
       end
       pos = pos + size + 2
+      compact()
     end
   elseif headers["content-length"] then
     local n = tonumber(headers["content-length"])
-    if not n or n < 0 then return nil, "invalid Content-Length" end
+    if not n or n < 0 or n ~= math.floor(n) then return nil, "invalid Content-Length" end
     local remaining = n
     while remaining > 0 do
       if pos > #buf then
@@ -529,16 +578,21 @@ local function parse_response(conn, max_bytes, opts)
         if more == nil then return nil, err end
         if more == false then return nil, "connection closed mid-body" end
       end
-      local take = math.min(remaining, #buf - pos + 1)
-      emit(buf:sub(pos, pos + take - 1))
-      pos = pos + take
-      remaining = remaining - take
+      local avail = #buf - pos + 1
+      local take = math.min(remaining, avail)
+      if take > 0 then
+        emit(buf:sub(pos, pos + take - 1))
+        pos = pos + take
+        remaining = remaining - take
+        compact()
+      end
     end
   else
     while true do
       if pos <= #buf then
         emit(buf:sub(pos))
         pos = #buf + 1
+        compact()
       end
       local more, err = pull()
       if more == nil then return nil, err end
@@ -618,6 +672,10 @@ function M.request(opts)
   if not fd then return nil, cerr end
   local conn
   if url_info.scheme == "https" then
+    if util.shutdown_signal() ~= 0 then
+      C.close(fd)
+      return nil, "shutdown requested"
+    end
     conn, cerr = connect_tls(fd, url_info.host, deadline)
     if not conn then
       C.close(fd)

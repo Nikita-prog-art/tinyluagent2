@@ -61,8 +61,15 @@ local function max_seq_in_dir(dir)
 end
 
 local function normalize_chat_env(env)
-  -- Subagents never inherit integration configuration. The integration also
-  -- has no tools in a subagent, but scrubbing tokens is defense in depth.
+  -- Subagents never inherit integration configuration. Scrub every inherited
+  -- TELEGRAM_* variable, not just the ones currently read by the integration.
+  local inherited = util.read_file("/proc/self/environ")
+  if inherited then
+    for entry in inherited:gmatch("[^%z]+") do
+      local name = entry:match("^([^=]+)=")
+      if name and name:match("^TELEGRAM_") then env[name] = false end
+    end
+  end
   for _, name in ipairs({
     "TELEGRAM_BOT_TOKEN",
     "TELEGRAM_API_BASE",
@@ -74,6 +81,17 @@ local function normalize_chat_env(env)
     env[name] = false
   end
   return env
+end
+
+local function remove_tree(path)
+  if not util.is_dir(path) then
+    os.remove(path)
+    return
+  end
+  for _, name in ipairs(util.list_dir(path) or {}) do
+    remove_tree(util.join(path, name))
+  end
+  os.remove(path)
 end
 
 function Manager.new(opts)
@@ -326,27 +344,31 @@ function Manager:create(task, fork, context, opts)
   }
   self.subs[id] = sub
   self.order[#self.order + 1] = id
+  local function fail_create(err)
+    self.subs[id] = nil
+    for idx = #self.order, 1, -1 do
+      if self.order[idx] == id then table.remove(self.order, idx) end
+    end
+    remove_tree(dir)
+    return nil, err
+  end
   if fork == true and context ~= nil then
     local hok, herr = util.write_json_file(util.join(dir, "history.json"), context)
     if not hok then
-      self.subs[id] = nil
-      return nil, "cannot save forked subagent history: " .. tostring(herr)
+      return fail_create("cannot save forked subagent history: " .. tostring(herr))
     end
   end
   local ok, err = self:_ensure_config_file(sub)
   if not ok then
-    self.subs[id] = nil
-    return nil, err
+    return fail_create(err)
   end
   local seq, werr = self:_write_message(sub, task)
   if not seq then
-    self.subs[id] = nil
-    return nil, werr
+    return fail_create(werr)
   end
   local job, jerr = self:_start_worker(sub)
   if not job then
-    self.subs[id] = nil
-    return nil, jerr
+    return fail_create(jerr)
   end
   util.info("created subagent %s (pid %s)", id, tostring(job.pid))
   return id
@@ -596,6 +618,7 @@ function Manager:wait_for_all(timeout_ms)
   local timeout = tonumber(timeout_ms) or self.timeout_ms
   local deadline = util.now_ms() + timeout
   while true do
+    if util.shutdown_signal() ~= 0 then return false, "shutdown requested" end
     for _, sub in pairs(self.subs) do
       self:_sync_worker(sub)
     end
@@ -622,8 +645,9 @@ function Manager:shutdown()
     local sub = self.subs[id]
     if sub and sub.job then
       if not proc.check(sub.job) then
+        proc.kill_tree(sub.job.pid, 15)
         proc.kill(sub.job.pid, 15, true)
-        proc.wait(sub.job, 500, { kill_on_timeout = true, grace_ms = 300, keep_files = true })
+        proc.wait(sub.job, 1000, { kill_on_timeout = true, grace_ms = 300, keep_files = true })
       end
       clear_worker_pid(sub.dir, sub.job.pid)
       sub.job = nil
@@ -632,11 +656,14 @@ function Manager:shutdown()
       local pid = sub.external_worker_pid
       if proc.is_worker_pid(pid, sub.dir) then
         proc.kill(pid, 15, true)
-        local deadline = util.now_ms() + 500
+        local deadline = util.now_ms() + 1000
         while proc.is_worker_pid(pid, sub.dir) and util.now_ms() < deadline do
           util.sleep(10)
         end
-        if proc.is_worker_pid(pid, sub.dir) then proc.kill(pid, 9, true) end
+        if proc.is_worker_pid(pid, sub.dir) then
+          proc.kill_tree(pid, 9)
+          proc.kill(pid, 9, true)
+        end
       end
       clear_worker_pid(sub.dir, pid)
       sub.external_worker_pid = nil
@@ -744,6 +771,7 @@ end
 
 -- Worker entry point, invoked as: luajit agent.lua --subagent-worker <dir>
 function Manager.worker_main(dir)
+  util.install_shutdown_signals()
   local config, cerr = util.read_json_file(util.join(dir, "config.json"))
   if not config then
     util.error("subagent worker cannot read config: %s", tostring(cerr))
@@ -921,10 +949,19 @@ function Manager.worker_main(dir)
       if n > inbox_cursor then inbox_cursor = n end
     end
     if history_corrupt or not history_existed then
-      util.warn("cannot recover active subagent turn: history is missing or corrupt (%s)",
-        tostring(history_err or "missing history"))
-      local ok = write_turn_responses(nil, "subagent history is missing or corrupt; active turn aborted")
-      return ok, true
+      if not history_corrupt and active_turn.pending_user
+        and #agent.messages == active_turn.pending_user.after_index then
+        util.warn("subagent history is missing; reconstructing active turn from pending user marker")
+        agent:add_user(active_turn.pending_user.text)
+        active_turn.pending_user = nil
+        checkpoint_history()
+        save_worker_state()
+      else
+        util.warn("cannot recover active subagent turn: history is missing or corrupt (%s)",
+          tostring(history_err or "missing history"))
+        local ok = write_turn_responses(nil, "subagent history is missing or corrupt; active turn aborted")
+        return ok, true
+      end
     end
     if active_turn.pending_user then
       local pu = active_turn.pending_user
@@ -966,6 +1003,11 @@ function Manager.worker_main(dir)
     pcall(function() agent:shutdown(true) end)
     cleanup_worker_pid()
     return 1
+  end
+  -- Even without worker_state.json, never leave an assistant tool_call without
+  -- tool results in history before adding a new user message.
+  if repair_incomplete_tool_calls(agent.messages) then
+    checkpoint_history()
   end
   local idle_ms = tonumber(config.idle_ms) or 120000
   local last_activity = util.now_ms()
@@ -1030,7 +1072,7 @@ function Manager.worker_main(dir)
     return tonumber(config.parent_pid)
   end
 
-  while true do
+  while util.shutdown_signal() == 0 do
     local processed = false
     local fatal = false
     local seq = next_pending_inbox()
@@ -1065,6 +1107,12 @@ function Manager.worker_main(dir)
         })
         checkpoint_history()
         save_worker_state()
+        if util.shutdown_signal() ~= 0 then
+          -- Leave active_turn checkpointed for the next worker; do not turn
+          -- an intentional shutdown into a failed response.
+          exit_code = 128 + util.shutdown_signal()
+          break
+        end
         if not write_turn_responses(final, err) then
           fatal = true
         end
@@ -1110,6 +1158,9 @@ function Manager.worker_main(dir)
   end
   pcall(function() agent:shutdown(true) end)
   cleanup_worker_pid()
+  if exit_code == 0 and util.shutdown_signal() ~= 0 then
+    exit_code = 128 + util.shutdown_signal()
+  end
   return exit_code
 end
 

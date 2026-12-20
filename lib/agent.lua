@@ -142,7 +142,7 @@ local function fork_history(messages)
       if ok_copy and type(copy) == "table" then out[#out + 1] = copy end
     end
   end
-  return out
+  return json.array(out)
 end
 
 function Agent:_send_to_parent(message)
@@ -390,6 +390,7 @@ function Agent:run_until_final(opts)
   local extra_used = false
   local allow_extra = false
   while true do
+    if util.shutdown_signal() ~= 0 then return nil, "shutdown requested" end
     if llm_calls >= max_iter then
       if not allow_extra or extra_used then break end
       extra_used = true
@@ -406,6 +407,7 @@ function Agent:run_until_final(opts)
     for k, v in pairs(opts) do llm_opts[k] = v end
     llm_opts.images = self.images
     local resp, err = llm.chat(self.llm_config, self.messages, tools_defs, llm_opts)
+    if util.shutdown_signal() ~= 0 then return nil, "shutdown requested" end
     if not resp then return nil, err end
     local msg = resp.message
     self.messages[#self.messages + 1] = msg
@@ -442,6 +444,7 @@ function Agent:run_until_final(opts)
             result = "Error: tool '" .. tostring(fn.name) .. "' raised: " .. tostring(value)
           end
         end
+        if util.shutdown_signal() ~= 0 then return nil, "shutdown requested" end
         self.messages[#self.messages + 1] = {
           role = "tool",
           tool_call_id = tc.id,
@@ -503,9 +506,11 @@ function Agent:run_until_final(opts)
         local timeout = tonumber(self.config.background_wait_ms) or 60000
         local deadline = util.now_ms() + timeout
         util.info("waiting for background jobs before finalizing")
-        while tools.running_jobs(self) > 0 and util.now_ms() < deadline do
+        while tools.running_jobs(self) > 0 and util.now_ms() < deadline
+          and util.shutdown_signal() == 0 do
           util.sleep(20)
         end
+        if util.shutdown_signal() ~= 0 then return nil, "shutdown requested" end
         if tools.running_jobs(self) > 0 then
           self.messages[#self.messages + 1] = {
             role = "user",
@@ -520,6 +525,7 @@ function Agent:run_until_final(opts)
         waited = true
         util.info("waiting for subagents before finalizing")
         local ok, werr = self.subagents:wait_for_all(tonumber(self.config.subagent_wait_ms) or 600000)
+        if util.shutdown_signal() ~= 0 then return nil, "shutdown requested" end
         if not ok then
           self.messages[#self.messages + 1] = {
             role = "user",

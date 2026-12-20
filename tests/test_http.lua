@@ -60,6 +60,20 @@ return function(T)
     end)
   end)
 
+  T.test("streams a large chunked response without quadratic buffering", function()
+    T.with_server("tests/fixtures/http_mock.lua", {}, function(server)
+      local count = 0
+      local r, err = http.request({
+        url = server.url .. "/large",
+        timeout_ms = 3000,
+        on_body_chunk = function(chunk) count = count + 1 end,
+      })
+      T.assert_true(r ~= nil, err)
+      T.assert_eq(#r.body, 500 * 1024)
+      T.assert_eq(count, 500)
+    end)
+  end)
+
   T.test("sends Host and User-Agent headers", function()
     T.with_server("tests/fixtures/http_mock.lua", {}, function(server)
       local r, err = http.request({ url = server.url .. "/headers", timeout_ms = 1000 })
@@ -143,6 +157,13 @@ return function(T)
       T.assert_true(r ~= nil, err)
       T.assert_eq(r.status, 200)
       T.assert_eq(json.decode(r.body).tls, true)
+      local ip_r, ip_err = http.request({
+        url = "https://127.0.0.1:" .. server.port .. "/secure",
+        timeout_ms = 1500,
+      })
+      T.assert_true(ip_r ~= nil, ip_err)
+      T.assert_eq(ip_r.status, 200)
+      T.assert_eq(json.decode(ip_r.body).tls, true)
     end)
 
     util.setenv("SSL_CERT_FILE", T.util.join(T.root, "tests/fixtures/tls/does-not-exist.crt"))

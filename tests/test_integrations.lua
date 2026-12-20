@@ -307,4 +307,46 @@ return {
     T.assert_contains(err, "TELEGRAM_BOT_TOKEN")
     manager:stop_all()
   end)
+
+  T.test("telegram rejects invalid API base and redacts token from errors", function()
+    local old = {
+      token = os.getenv("TELEGRAM_BOT_TOKEN"),
+      base = os.getenv("TELEGRAM_API_BASE"),
+      any = os.getenv("TELEGRAM_ALLOW_ANY_CHAT"),
+    }
+    local token = "SECRET_TOKEN_XYZ"
+    util.setenv("TELEGRAM_BOT_TOKEN", token)
+    util.setenv("TELEGRAM_ALLOW_ANY_CHAT", "1")
+    local ws = T.tmp_dir("telegram-redact")
+    local state = util.join(ws, ".agent/integrations")
+    local ok, test_err = pcall(function()
+      util.setenv("TELEGRAM_API_BASE", "api.telegram.org")
+      local manager = IntegrationManager.new({ workspace = ws, state_dir = state })
+      local entry, err = manager:load_path(util.join(T.root, "integrations/telegram.lua"))
+      T.assert_true(entry == nil)
+      T.assert_contains(err, "TELEGRAM_API_BASE")
+      T.assert_true(not tostring(err):find(token, 1, true), "token leaked in init error")
+      manager:stop_all()
+
+      T.with_server("tests/fixtures/telegram_leak.lua", {}, function(server)
+        util.setenv("TELEGRAM_API_BASE", server.url)
+        local manager2 = IntegrationManager.new({ workspace = ws, state_dir = state })
+        local entry2, err2 = manager2:load_path(util.join(T.root, "integrations/telegram.lua"))
+        T.assert_true(entry2 ~= nil, err2)
+        local sent, serr = manager2:call_tool("telegram", "send_message", {
+          chat_id = "1",
+          text = "hi",
+        })
+        T.assert_true(sent == nil)
+        T.assert_true(type(serr) == "string")
+        T.assert_true(not serr:find(token, 1, true), "token leaked in transport error: " .. serr)
+        T.assert_contains(serr, "<redacted>")
+        manager2:stop_all()
+      end)
+    end)
+    util.setenv("TELEGRAM_BOT_TOKEN", old.token)
+    util.setenv("TELEGRAM_API_BASE", old.base)
+    util.setenv("TELEGRAM_ALLOW_ANY_CHAT", old.any)
+    if not ok then error(test_err, 0) end
+  end)
 end

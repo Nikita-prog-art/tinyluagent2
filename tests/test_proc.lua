@@ -134,6 +134,16 @@ return function(T)
     T.assert_true(elapsed < 150, "lock acquisition blocked for " .. tostring(elapsed) .. "ms")
   end)
 
+  T.test("spawned children restore default SIGPIPE", function()
+    local r = proc.run({ "/bin/sh", "-c", "seq 1 100000 | head -n 1 >/dev/null" }, {
+      timeout_ms = 3000,
+    })
+    T.assert_true(r ~= nil)
+    T.assert_eq(r.exit_code, 0, r.stderr)
+    T.assert_true(not tostring(r.stderr):find("Broken pipe", 1, true),
+      "child inherited ignored SIGPIPE: " .. tostring(r.stderr))
+  end)
+
   T.test("polls a background job and reads its output", function()
     local dir = T.tmp_dir("proc-bg")
     local out = util.join(dir, "out")

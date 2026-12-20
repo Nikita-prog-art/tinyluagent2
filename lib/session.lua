@@ -136,7 +136,7 @@ end
 
 function M.load()
   local path = M.path()
-  if not util.file_exists(path) then return nil, nil end
+  if not util.path_exists(path) then return nil, nil end
   local data, err = util.read_json_file(path)
   if not data then return nil, err end
   if type(data) ~= "table" or json.is_array(data) then
@@ -247,7 +247,7 @@ end
 
 function M.archive_existing()
   local path = M.path()
-  if not util.file_exists(path) then return true, nil end
+  if not util.path_exists(path) then return true, nil end
   local data = util.read_json_file(path)
   local session_id = type(data) == "table" and data.session_id or "session"
   local archived, err = archive_file(path, session_id)

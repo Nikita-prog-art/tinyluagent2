@@ -31,6 +31,10 @@ local function redirect_child(argv, opts)
   -- This runs in the forked child. Any error must end the child, never
   -- continue into the parent's Lua state.
   if opts.new_pgroup then C.setpgid(0, 0) end
+  -- exec preserves ignored signals; give children normal Unix defaults.
+  C.signal(13, ffi.cast("sighandler_t", 0)) -- SIGPIPE
+  C.signal(2, ffi.cast("sighandler_t", 0)) -- SIGINT
+  C.signal(15, ffi.cast("sighandler_t", 0)) -- SIGTERM
   if opts.env then
     for k, v in pairs(opts.env) do
       if v == false or v == nil then
@@ -267,6 +271,36 @@ function M.kill(pid, sig, group)
   return C.kill(pid, sig) == 0
 end
 
+function M.descendants(pid)
+  pid = tonumber(pid)
+  if not pid or pid <= 0 then return {} end
+  local children = {}
+  for _, name in ipairs(util.list_dir("/proc") or {}) do
+    local n = tonumber(name)
+    if n and n ~= pid then
+      local data = util.read_file("/proc/" .. name .. "/stat")
+      if data then
+        local close = data:find(")", 1, true)
+        if close then
+          local ppid = tonumber(data:sub(close + 2):match("^%S+%s+(%d+)"))
+          if ppid == pid then children[#children + 1] = n end
+        end
+      end
+    end
+  end
+  return children
+end
+
+function M.kill_tree(pid, sig)
+  sig = sig or SIGTERM
+  for _, child in ipairs(M.descendants(pid)) do
+    M.kill_tree(child, sig)
+    M.kill(child, sig, true)
+    M.kill(child, sig, false)
+  end
+  return true
+end
+
 function M.is_alive(pid)
   if not pid or pid <= 0 then return false end
   if C.kill(pid, 0) == 0 then return true end
@@ -275,12 +309,38 @@ end
 
 -- Waits for a job. If timeout_ms is reached the process group is terminated
 -- (TERM, then KILL) when opts.kill_on_timeout is true.
+local function kill_job_tree(job, sig, grace_ms)
+  M.kill(job.pid, sig, job.new_pgroup)
+  local grace = util.now_ms() + (grace_ms or 200)
+  while util.now_ms() < grace do
+    if M.check(job) then return true end
+    util.sleep(10)
+  end
+  if not job.done then
+    M.kill(job.pid, SIGKILL, job.new_pgroup)
+    local status = ffi.new("int[1]")
+    C.waitpid(job.pid, status, 0)
+    local exit_code, sigcode = decode_status(status[0])
+    job.done = true
+    job.exit_code = exit_code
+    job.signal = sigcode
+    job.ok = false
+    job.finished_ms = util.now_ms()
+  end
+  return job.done
+end
+
 function M.wait(job, timeout_ms, opts)
   opts = opts or {}
   local deadline = timeout_ms and (util.now_ms() + timeout_ms) or nil
   local timed_out = false
   while true do
     if M.check(job) then break end
+    if util.shutdown_signal() ~= 0 then
+      kill_job_tree(job, SIGTERM, 200)
+      timed_out = true
+      break
+    end
     if deadline and util.now_ms() >= deadline then
       timed_out = true
       if opts.kill_on_timeout ~= false then

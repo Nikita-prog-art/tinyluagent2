@@ -36,9 +36,27 @@ local function save_state(ctx)
   return ok
 end
 
+local function redact_token(text, token)
+  text = tostring(text or "")
+  if type(token) ~= "string" or token == "" then return text end
+  local out = {}
+  local pos = 1
+  while true do
+    local i = text:find(token, pos, true)
+    if not i then
+      out[#out + 1] = text:sub(pos)
+      break
+    end
+    out[#out + 1] = text:sub(pos, i - 1)
+    out[#out + 1] = "<redacted>"
+    pos = i + #token
+  end
+  return table.concat(out)
+end
+
 local function api_call(ctx, method, payload)
   local t = ctx._telegram
-  local base = (ctx.env("TELEGRAM_API_BASE", "https://api.telegram.org") or "https://api.telegram.org"):gsub("/+$", "")
+  local base = t.base or (ctx.env("TELEGRAM_API_BASE", "https://api.telegram.org") or "https://api.telegram.org"):gsub("/+$", "")
   local url = base .. "/bot" .. t.token .. "/" .. method
   local timeout_ms = tonumber(ctx.env("TELEGRAM_TIMEOUT_MS", "15000")) or 15000
   local body = ctx.json.encode(payload or {})
@@ -53,22 +71,22 @@ local function api_call(ctx, method, payload)
     })
   end)
   if not ok then
-    return nil, "telegram transport error: " .. tostring(res)
+    return nil, redact_token("telegram transport error: " .. tostring(res), t.token)
   end
   if not res then
-    return nil, "telegram transport error: " .. tostring(err)
+    return nil, redact_token("telegram transport error: " .. tostring(err), t.token)
   end
   if res.status < 200 or res.status >= 300 then
     local detail = res.body or ""
     if #detail > 500 then detail = detail:sub(1, 500) .. "..." end
-    return nil, string.format("telegram HTTP %d: %s", res.status, detail)
+    return nil, redact_token(string.format("telegram HTTP %d: %s", res.status, detail), t.token)
   end
   local dok, decoded = pcall(ctx.json.decode, res.body)
   if not dok or type(decoded) ~= "table" then
     return nil, "telegram returned invalid JSON"
   end
   if decoded.ok == false then
-    return nil, "telegram: " .. tostring(decoded.description or "API error")
+    return nil, redact_token("telegram: " .. tostring(decoded.description or "API error"), t.token)
   end
   return decoded.result
 end
@@ -162,8 +180,15 @@ function M.init(ctx)
   if not token or token == "" then
     return false, "TELEGRAM_BOT_TOKEN is required for the telegram integration"
   end
+  local base = (ctx.env("TELEGRAM_API_BASE", "https://api.telegram.org")
+    or "https://api.telegram.org"):gsub("/+$", "")
+  local parsed, uerr = ctx.http.parse_url(base .. "/")
+  if not parsed then
+    return false, redact_token("invalid TELEGRAM_API_BASE: " .. tostring(uerr), token)
+  end
   ctx._telegram = {
     token = token,
+    base = base,
     state = load_state(ctx),
     last_poll_ms = nil,
     last_error_log_ms = nil,

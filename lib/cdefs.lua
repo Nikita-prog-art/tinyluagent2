@@ -96,6 +96,7 @@ struct dirent {
 struct dirent *readdir(DIR *dir);
 typedef void (*sighandler_t)(int);
 sighandler_t signal(int signum, sighandler_t handler);
+int siginterrupt(int sig, int flag);
 
 typedef struct ssl_ctx_st SSL_CTX;
 typedef struct ssl_st SSL;
@@ -120,6 +121,9 @@ int SSL_get_error(const SSL *ssl, int ret);
 int SSL_shutdown(SSL *ssl);
 long SSL_ctrl(SSL *ssl, int cmd, long larg, void *parg);
 int SSL_set1_host(SSL *ssl, const char *hostname);
+typedef struct x509_verify_param_st X509_VERIFY_PARAM;
+X509_VERIFY_PARAM *SSL_get0_param(SSL *ssl);
+int X509_VERIFY_PARAM_set1_ip_asc(X509_VERIFY_PARAM *param, const char *ipasc);
 long SSL_get_verify_result(const SSL *ssl);
 int SSL_CTX_use_certificate_chain_file(SSL_CTX *ctx, const char *file);
 int SSL_CTX_use_PrivateKey_file(SSL_CTX *ctx, const char *file, int type);

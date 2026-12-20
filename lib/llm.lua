@@ -40,7 +40,7 @@ local function transport_retryable(err)
     "invalid character in header", "cannot load libcrypto", "cannot load libssl",
     "cannot load default CA certificates", "OpenSSL libraries are unavailable",
     "SSL_CTX_new failed", "TLS_client_method failed", "SSL_new failed",
-    "SSL_set_fd failed", "response too large",
+    "SSL_set_fd failed", "cannot enable TLS IP verification", "response too large",
   }) do
     if msg:find(needle, 1, true) then return false end
   end
@@ -372,6 +372,7 @@ function M.chat(config, messages, tools, opts)
   local retry_delay_ms = math.max(0, tonumber(opts.retry_delay_ms) or tonumber(config.retry_delay_ms) or 200)
 
   local function attempt_request()
+    if util.shutdown_signal() ~= 0 then return nil, "shutdown requested", false end
     local parser = new_sse_parser(delta_handler())
     local sse_mode = false
     local res, err = http.request({
@@ -391,6 +392,7 @@ function M.chat(config, messages, tools, opts)
         if sse_mode and not parser.error then parser:feed(chunk) end
       end,
     })
+    if util.shutdown_signal() ~= 0 then return nil, "shutdown requested", false end
     if not res then
       return nil, "LLM request failed: " .. tostring(err), transport_retryable(err)
     end
@@ -461,6 +463,7 @@ function M.chat(config, messages, tools, opts)
 
   local last_result, last_err
   for attempt = 1, attempts do
+    if util.shutdown_signal() ~= 0 then return nil, "shutdown requested" end
     current_deltas = {}
     if opts.on_attempt_start then opts.on_attempt_start(attempt) end
     local started = util.now_ms()
@@ -483,6 +486,7 @@ function M.chat(config, messages, tools, opts)
     util.warn("LLM request attempt %d/%d failed: %s; retrying in %dms",
       attempt, attempts, tostring(err), delay)
     if delay > 0 then util.sleep(delay) end
+    if util.shutdown_signal() ~= 0 then return nil, "shutdown requested" end
   end
   return last_result, last_err
 end

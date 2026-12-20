@@ -211,6 +211,9 @@ return function(T)
       { "--background-wait-ms", "0" },
       { "--subagent-wait-ms", "-5" },
       { "--subagent-idle-ms", "0" },
+      { "--llm-timeout-ms", "1e309" },
+      { "--llm-retries", "1e309" },
+      { "--max-iterations", "1e309" },
     }
     for _, case in ipairs(cases) do
       local r = T.run_agent({ case[1], case[2], "-p", "hi" }, {
@@ -430,6 +433,26 @@ return function(T)
       T.assert_true(r3 ~= nil)
       T.assert_true(r3.exit_code ~= 0)
       T.assert_contains(r3.stderr, "system-file")
+      T.assert_eq(util.read_file(session_path), before)
+      T.assert_eq(#(util.list_dir(util.join(ws, ".agent/archives")) or {}), 0)
+      local r4 = T.run_agent({ "--no-resume", "-p", "second" }, {
+        env = T.agent_env(server, { AGENT_LLM_RETRIES = "-1" }),
+        workspace = ws,
+        timeout_ms = 5000,
+      })
+      T.assert_true(r4 ~= nil)
+      T.assert_eq(r4.exit_code, 2, r4.stderr)
+      T.assert_contains(r4.stderr, "integer")
+      T.assert_eq(util.read_file(session_path), before)
+      T.assert_eq(#(util.list_dir(util.join(ws, ".agent/archives")) or {}), 0)
+      local r5 = T.run_agent({ "--no-resume", "-p", "second" }, {
+        env = T.agent_env(server, { AGENT_MAX_ITERATIONS = "1e309" }),
+        workspace = ws,
+        timeout_ms = 5000,
+      })
+      T.assert_true(r5 ~= nil)
+      T.assert_eq(r5.exit_code, 2, r5.stderr)
+      T.assert_contains(r5.stderr, "integer")
       T.assert_eq(util.read_file(session_path), before)
       T.assert_eq(#(util.list_dir(util.join(ws, ".agent/archives")) or {}), 0)
     end)
@@ -697,6 +720,39 @@ return function(T)
       T.assert_true(r ~= nil)
       T.assert_eq(r.exit_code, 0, r.stderr)
       T.assert_eq(trim(r.stdout), "HANDOFF_FAILED_OK")
+    end)
+  end)
+
+  T.test("SIGTERM gracefully shuts down background shell jobs", function()
+    T.with_server("tests/fixtures/signal_bg.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-signal-bg")
+      local out = util.join(ws, "agent.out")
+      local err = util.join(ws, "agent.err")
+      local job = T.proc.spawn({
+        T.interp, T.agent_script, "--cwd", ws, "--background-wait-ms", "30000", "-p", "start",
+      }, {
+        cwd = T.root,
+        env = T.agent_env(server),
+        stdout_path = out,
+        stderr_path = err,
+        keep_files = true,
+        new_pgroup = true,
+      })
+      T.assert_true(job ~= nil)
+      local pid_file = util.join(ws, "job.pid")
+      T.assert_true(T.wait_until(function()
+        return util.file_exists(pid_file)
+      end, 5000, 20), "background sh job did not start")
+      local child_pid = tonumber(util.read_file(pid_file) or "")
+      T.assert_true(child_pid ~= nil and child_pid > 0)
+      T.assert_true(T.proc.is_alive(child_pid))
+      T.proc.kill(job.pid, 15, false)
+      local result = T.proc.wait(job, 3000, { kill_on_timeout = true, grace_ms = 500, keep_files = true })
+      T.assert_true(result ~= nil)
+      T.assert_eq(result.exit_code, 128 + 15, util.read_file(err))
+      T.assert_true(T.wait_until(function()
+        return not T.proc.is_alive(child_pid)
+      end, 2000, 20), "background sh process survived agent SIGTERM")
     end)
   end)
 
@@ -1364,6 +1420,19 @@ return function(T)
       table.sort(names)
       T.assert_eq(table.concat(names, ","), "handoff,send_message,sh")
       T.assert_true(not (sub_req.json.messages[1].content or ""):find("Integrations:", 1, true))
+    end)
+  end)
+  T.test("subagents scrub all inherited TELEGRAM_* environment variables", function()
+    T.with_server("tests/fixtures/subagent_env.lua", {}, function(server)
+      local ws = T.tmp_dir("e2e-subagent-env")
+      local r = T.run_agent({ "--enable-subagents", "-p", "check env" }, {
+        env = T.agent_env(server, { TELEGRAM_POLL_INTERVAL_MS = "leak-me" }),
+        workspace = ws,
+        timeout_ms = 10000,
+      })
+      T.assert_true(r ~= nil)
+      T.assert_eq(r.exit_code, 0, r.stderr)
+      T.assert_eq(trim(r.stdout), "ENV_OK")
     end)
   end)
 end

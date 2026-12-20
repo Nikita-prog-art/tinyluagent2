@@ -1,6 +1,7 @@
 return function(T)
   local Manager = require("lib.subagent")
   local util = T.util
+  local proc = require("lib.proc")
 
   T.section("subagent")
 
@@ -19,6 +20,8 @@ return function(T)
       base_url = "http://127.0.0.1:1/v1",
       model = "mock",
       timeout_ms = 100,
+      retries = 0,
+      retry_delay_ms = 0,
       max_iterations = 1,
       idle_ms = 1,
     }
@@ -147,5 +150,100 @@ return function(T)
     T.assert_true(type(response) == "table")
     T.assert_eq(response.ok, false)
     T.assert_contains(response.error, "invalid subagent inbox")
+  end)
+
+  T.test("create_subagent removes its mailbox when worker start fails", function()
+    local ws = T.tmp_dir("subagent-create-fail-ws")
+    local root = T.tmp_dir("subagent-create-fail-root")
+    local manager = Manager.new({
+      state_dir = root,
+      workspace = ws,
+      llm_config = { session_id = "main_create_fail", base_url = "http://127.0.0.1:1/v1", model = "mock" },
+      config = {},
+      agent_script = T.agent_script,
+    })
+    local original_spawn = proc.spawn
+    proc.spawn = function() return nil, "spawn failed" end
+    local ok, test_err = pcall(function()
+      local id, err = manager:create("task", false, nil, {})
+      T.assert_eq(id, nil)
+      T.assert_contains(tostring(err), "spawn failed")
+    end)
+    proc.spawn = original_spawn
+    if not ok then error(test_err, 0) end
+    T.assert_eq(#manager.order, 0)
+    T.assert_eq(#(util.list_dir(root) or {}), 0)
+  end)
+
+  T.test("worker repairs dangling tool calls even without worker_state.json", function()
+    local root = T.tmp_dir("subagent-worker-orphan-root")
+    local ws = T.tmp_dir("subagent-worker-orphan-ws")
+    local id = "sa_worker_orphan"
+    local dir = write_fake_sub(root, id, "main_worker_orphan", ws)
+    local history = {
+      { role = "system", content = "old system" },
+      { role = "user", content = "old task" },
+      {
+        role = "assistant",
+        content = "",
+        tool_calls = {
+          {
+            id = "call_orphan",
+            type = "function",
+            ["function"] = { name = "sh", arguments = "{}" },
+          },
+        },
+      },
+    }
+    assert(util.write_json_file(util.join(dir, "history.json"), history))
+    assert(util.write_json_file(util.join(dir, "inbox/000001.json"), {
+      seq = 1,
+      text = "new task",
+    }))
+    local rc = Manager.worker_main(dir)
+    T.assert_eq(rc, 0)
+    local repaired = util.read_json_file(util.join(dir, "history.json"))
+    T.assert_true(type(repaired) == "table")
+    local saw_interrupted, saw_new_user = false, false
+    for _, m in ipairs(repaired) do
+      if m.role == "tool" and tostring(m.content):find("Tool call interrupted", 1, true) then
+        saw_interrupted = true
+      end
+      if m.role == "user" and m.content == "new task" then saw_new_user = true end
+    end
+    T.assert_true(saw_interrupted, "dangling tool call was not repaired")
+    T.assert_true(saw_new_user, "new task was not appended")
+    local response = util.read_json_file(util.join(dir, "responses/000001.json"))
+    T.assert_true(type(response) == "table")
+    T.assert_eq(response.ok, false)
+    T.assert_true(not tostring(response.error):find("history is missing", 1, true))
+  end)
+
+  T.test("worker reconstructs first turn when history is missing but pending_user exists", function()
+    local root = T.tmp_dir("subagent-worker-missing-first-root")
+    local ws = T.tmp_dir("subagent-worker-missing-first-ws")
+    local id = "sa_worker_missing_first"
+    local dir = write_fake_sub(root, id, "main_worker_missing_first", ws)
+    assert(util.write_file(util.join(dir, "inbox/000001.json"), "ignored"))
+    assert(util.write_json_file(util.join(dir, "worker_state.json"), {
+      inbox_cursor = 0,
+      active_turn = {
+        seqs = { 1 },
+        pending_user = { after_index = 1, text = "initial task" },
+      },
+    }))
+    local rc = Manager.worker_main(dir)
+    T.assert_eq(rc, 0)
+    local history = util.read_json_file(util.join(dir, "history.json"))
+    T.assert_true(type(history) == "table")
+    local found = false
+    for _, m in ipairs(history) do
+      if m.role == "user" and m.content == "initial task" then found = true end
+    end
+    T.assert_true(found, "initial task was not reconstructed")
+    local response = util.read_json_file(util.join(dir, "responses/000001.json"))
+    T.assert_true(type(response) == "table")
+    T.assert_eq(response.ok, false)
+    T.assert_true(not tostring(response.error):find("history is missing", 1, true))
   end)
 end
